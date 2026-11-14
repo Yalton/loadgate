@@ -1,0 +1,9 @@
+# Signatures treated as heavy before loadgate has measured them. Compiled
+# into the binary. A signature leaves this list's control once it has three
+# measured runs; from then on the measurements decide.
+heavy = [
+    "dotnet test",
+    "cargo test",
+    "godot --headless",
+    "pytest -n",
+]

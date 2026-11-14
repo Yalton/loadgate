@@ -1,0 +1,482 @@
+# loadgate — keep heavy agent commands off a busy workstation
+
+Status: design, written 2026-11-13. Implementation has started; the
+README says what works.
+
+Companion spec: `/data/fast/Projects/Tech/ProgramsBots/Vapula/docs/compute-offload.md`
+describes the remote side (`vapula run`, the router, the runner daemon).
+loadgate is the local side only.
+
+## What this is for
+
+On 2026-11-13 one Claude Code session ran a `dotnet test` reachability sweep
+that put 188 runnable threads on a 16-core desktop. Load average reached 175
+and the machine was close to unusable. Nothing stopped it, and nothing told
+the session that idle machines were available. An earlier owner ruling
+(2026-11-07, recorded in sundering's `tools/remote-bot-eval`) already said
+heavy test runs leave the desktop, but it is enforced only for one tool in
+one repository.
+
+loadgate is a small local tool that sits in front of an agent's shell
+commands. When a command is known to be heavy and the machine cannot absorb
+it, loadgate refuses the command and tells the agent to rerun it through an
+offload command. It learns which commands are heavy by measuring them.
+
+It must be useful without Vapula. The offload command is a configured
+string; with none configured, loadgate offers only a capped local run.
+
+## Non-goals
+
+- Running anything remotely. That is `vapula run`.
+- Choosing a remote host.
+- Sandboxing or security. An agent that wants to evade the gate can. The
+  gate exists to stop accidents, and the CPU backstop covers what it misses.
+- Gating commands a human types in their own terminal.
+
+## Parts
+
+1. **Gate**: a Claude Code `PreToolUse` hook on the Bash tool.
+2. **Meter**: records CPU time used by each Bash command.
+3. **Ledger**: a local file of command signatures and what they cost.
+4. **Capped runner**: `loadgate capped -- CMD`, a local fallback that runs a
+   command at low priority on a few cores.
+5. **Backstop**: a systemd slice that limits how much CPU agent sessions can
+   take from the desktop, whatever the gate decides.
+
+## The gate
+
+### Decision
+
+For each Bash tool call the hook computes the command's signatures (below)
+and looks them up in the ledger. It then decides:
+
+| Ledger says | Machine load | Decision |
+|---|---|---|
+| unknown or light | any | allow |
+| heavy | below threshold | allow |
+| heavy | at or above threshold | deny |
+| saturating | below threshold | allow, with a one-line advisory |
+| saturating | at or above threshold | deny |
+
+Nothing is refused on an idle machine (owner decision, 2026-11-13). A heavy
+command is never denied for being heavy, only for arriving when the machine
+is already loaded.
+
+"Saturating" is a second class above "heavy": a command whose measured
+average core use is at least `saturate_cores` (default: 75% of the
+machine's cores). A pressure-only gate lets such a command through on an
+idle machine, which is what happened on 2026-11-13. The owner chose not to
+deny it. Instead the hook allows it and attaches one line of context for
+the agent, for example: "loadgate: this command used 14 of 16 cores last
+run; `vapula run -- ...` would run it elsewhere." The agent decides.
+Protection of the desktop in this case comes from the backstop, not the
+gate. The advisory is returned as `additionalContext` with no
+`permissionDecision`, so the hook does not also approve a command the user
+would otherwise be asked about. The model receives it as
+`PreToolUse:Bash hook additional context: <text>` (confirmed in a real
+session, with and without `permissionDecision: "allow"`).
+
+The threshold is the 1-minute load average, default 24 on this 16-core
+machine (the owner's range is 20 to 30, which they find tolerable). It is
+configured as an absolute number, because that is the number the owner sees
+in `uptime`. Load average lags a sudden spike by tens of seconds, so the
+hook also treats the machine as loaded when the count of currently runnable
+tasks (fourth field of `/proc/loadavg`) is at least twice the threshold.
+
+### Always allowed
+
+- Commands that already start with the offload command, `loadgate`, or
+  `ssh`.
+- Commands carrying the local override (below).
+- Everything, when the hook fails, times out, or cannot read its ledger.
+  The gate fails open and stays silent. A broken gate must never block
+  work.
+
+### Deny message
+
+One line, returned as `permissionDecisionReason`, for example:
+
+```
+loadgate: `dotnet test` used 8 cores for 11 min in its heaviest of 2 recorded runs and this machine is busy (load 31, limit 24). Rerun as: vapula run -- dotnet test tests/Sundering.CoreTests --filter ... (must run here? prefix with LOADGATE=local)
+```
+
+The evidence is the kept run that used the most CPU, since the class is
+decided by the high percentile and the latest run may have been a quick
+filtered one.
+
+The message contains the full rewritten command so the agent can copy it.
+A plain single command is rewritten by putting the offload command in
+front. Anything else (a chain, a pipe, a loop, a leading `NAME=value`) is
+rewritten as `OFFLOAD sh -c '<command>'`, because a prefix would only
+reach the first part of it. A command of several lines cannot be shown on
+one line; the message then says `Rerun it through: OFFLOAD sh -c '<the
+command>'`. With no offload command configured, `loadgate capped --` takes
+its place.
+
+The gate denies and explains; it does not silently rewrite the command to
+run remotely (owner decision). A silent rewrite would surprise an agent
+whose test needs the local display or GPU.
+
+Hook output shape (Claude Code hooks reference): JSON on stdout, exit 0,
+
+```json
+{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "..."}}
+```
+
+The model receives the reason as the tool result, marked as an error,
+with a fixed prefix: `PreToolUse:Bash hook error: <reason>`. The command
+does not run. The deny holds in `--dangerously-skip-permissions` sessions
+(confirmed by the spike). In the spike a model that had been told to make
+one call and stop did not rerun the suggested command, saying the
+instruction came from a hook and not from the user. Given an ordinary task
+("run tools/burn 2 1 and tell me what it printed"), the same model read
+the deny, reran through the suggested command, and reported the output
+(gate trial, 2026-11-13).
+
+A command is looked up by each of its non-exempt segment signatures and,
+when it has several, by the whole chain; the worst class found decides.
+Denies, overrides and advisories are appended to `gate.log` in the state
+directory.
+
+### Local override
+
+A command that begins with `LOADGATE=local ` is allowed and logged. It is
+for work that cannot leave the machine: anything needing the display, the
+local GPU, a local device, or local-only services. The override is an
+ordinary environment assignment, so the command still runs unchanged.
+
+If the offload command reports that no host is available (see exit codes in
+the Vapula spec), the agent's fallback is `loadgate capped -- CMD`.
+
+### Cost budget
+
+The hook runs before every Bash call in every session, including
+subagents. Budget: 15 ms at the 95th percentile, no network, no tokens when
+it allows. It reads one small ledger file and one `/proc` file.
+
+Language: Rust, one static binary with no runtime dependency (decided
+2026-11-13; the owner left the choice open). Measured on this machine at
+load 15: a minimal Python hook (`python3 -S -I`, reading JSON from stdin)
+takes 18 ms median and 20 ms at the 95th percentile, already over budget,
+against 2 ms for a process that does no interpreter start-up. The hook runs
+twice per Bash call (before and after) in every session, and it matters
+most when the machine is overloaded, which is when interpreter start-up is
+slowest. Rust 1.99 and cargo are installed. The implementing session must
+report the measured latency of the finished hook.
+
+## Signatures
+
+A signature identifies "the same kind of command" across runs. It is
+computed from the command text and the repository:
+
+1. Split the command on `&&`, `||`, `;` and `|` into segments.
+2. In each segment drop leading environment assignments and wrappers
+   (`nice`, `timeout N`, `time`, `env`, `stdbuf ...`).
+3. Drop trivial segments (`cd`, `echo`, `export`, `sleep`, `git` plumbing,
+   and similar; the list is configurable).
+4. A segment's signature is its program plus its subcommand words up to the
+   first option or path-like argument: `dotnet test`, `cargo test`,
+   `tools/validate`, `godot --headless` (a short table names the options
+   that count as part of the signature for specific programs).
+5. The key is `(repository root, segment signature)`. The repository root is
+   the main worktree's top level, so every worktree of a repository shares
+   one entry.
+
+A command is heavy if any of its segments is heavy. Measured cost is
+credited to a segment only when the command has exactly one non-trivial
+segment; otherwise it is credited to the whole normalized command. This
+avoids blaming `git status` for the cost of the `dotnet test` it was
+chained to.
+
+The same signature can be cheap or expensive depending on arguments
+(`dotnet test --filter OneTest` versus a full sweep). The ledger therefore
+keeps the last several runs and classifies on a high percentile, not the
+mean, and a deny message must show the evidence so the agent can judge.
+Expect false positives here; the override exists for them.
+
+## The meter
+
+Requirement: for each Bash tool call, record wall-clock seconds and CPU
+seconds (user plus system) including child processes, at near-zero cost.
+
+Claude Code hooks do not report CPU use. `PostToolUse` gives only
+`duration_ms`. The meter is therefore a `CLAUDE_CODE_SHELL_PREFIX` wrapper
+(chosen by the spike of 2026-11-13, Claude Code 2.1.325, zsh; evidence in
+"Verified by experiment" below).
+
+### How the prefix behaves
+
+With `CLAUDE_CODE_SHELL_PREFIX=/path/to/wrapper` set, Claude Code runs the
+wrapper with exactly one argument for every process it would otherwise
+start through a shell:
+
+- **Bash tool calls.** The argument is the whole shell invocation:
+
+  ```
+  source ~/.claude/shell-snapshots/snapshot-zsh-….sh 2>/dev/null || true && { … setopt … ; } >/dev/null 2>&1 || true && … && eval '<the command, shell-quoted>' < /dev/null && pwd -P >| /…/claude-XXXX-cwd
+  ```
+
+  Without the prefix Claude Code runs this text as `/usr/bin/zsh -c TEXT`.
+  The wrapper must do the same; running it with `sh` would silently change
+  the shell the agent's commands run in.
+- **Hook commands.** The argument is the hook's command string.
+- **Stdio MCP servers.** The argument is the server's command line.
+
+Working directory tracking is done by the `pwd -P >| …-cwd` at the end of
+the invocation, inside the shell the wrapper starts, so running that shell
+as a child of the wrapper loses nothing: a `cd` in one call is still in
+effect for the next.
+
+### The wrapper
+
+`loadgate shell INVOCATION` (a subcommand of the same binary; the scaffold
+binary starts in about 2 ms, and the throwaway `sh` wrapper used in the spike added about
+9 ms per call because of its `date` and `sed` children):
+
+1. If the argument does not have the shape `… && eval WORD < /dev/null &&
+   pwd -P >| <path>-cwd` (taking the first ` && eval ` and the last tail,
+   since the command itself may contain either), it is not a Bash tool
+   call: `exec /bin/sh -c "$1"` and do nothing else. This keeps
+   hooks and MCP servers unmetered, cannot loop (the wrapper never starts
+   anything through the prefix), and leaves no extra process beside a
+   long-lived MCP server.
+2. Otherwise start `$SHELL -c "$1"` as a child with stdio inherited, wait
+   for it, and read the CPU time of waited-for children
+   (`getrusage(RUSAGE_CHILDREN)`), which covers every descendant the shell
+   waited for. Signals sent to the wrapper by another process (TERM, INT,
+   HUP, QUIT) are passed on to the shell.
+3. Append one line to `runs.log`: session id (`CLAUDE_CODE_SESSION_ID` is
+   in the wrapper's environment), working directory at start, the command
+   text (the shell-quoted word after `eval`, unquoted), start time, wall
+   seconds, user and system CPU seconds, exit status.
+4. Exit with the child's status. If anything in steps 2 to 3 other than
+   the command itself fails, still run the command and exit with its
+   status; the meter fails open like the gate.
+
+The wrapper's record is complete without the hooks: it has the command
+text, the directory and the session. The `PostToolUse` hook is not needed
+to measure anything; it only triggers folding `runs.log` into the ledger.
+`tool_use_id` is not visible to the wrapper. Where a record must be tied
+to one hook event, join on session id plus command text plus time; two
+identical commands running at once in one session have the same signature,
+so confusing them does no harm.
+
+The prefix is set in the `env` block of `~/.claude/settings.json`:
+`"env": {"CLAUDE_CODE_SHELL_PREFIX": "/path/to/loadgate-shell"}`. The spike
+confirmed that the `env` block works as well as the process environment.
+It tested only a value that is the path of one executable; whether the
+value may contain arguments (`loadgate shell`) was not tested. So the
+value points at one file: either a two-line script that runs
+`exec loadgate shell "$1"`, or a `loadgate-shell` link to the binary,
+which the binary recognises by the name it was started under.
+
+Commands run in the background (`run_in_background`) go through the
+wrapper too; their record is written when the shell exits.
+
+Known limits:
+
+- CPU used by processes the command leaves running after its shell exits
+  (daemons, `nohup … &` without `wait`) is not counted.
+- The recognition of a Bash tool call depends on the shape of the
+  invocation text, which is Claude Code's internal format and can change
+  with a release. The fallback is to pass the invocation through
+  unmetered, which is safe. `loadgate ledger` should show the date of the
+  last metered run so a silent stop is visible.
+
+Rejected: an exit trap added through `updatedInput` (shows in every
+transcript, defeated by a command's own trap) and wall-clock only (not
+needed).
+
+## The ledger
+
+One file per machine: `~/.local/state/loadgate/ledger.json`, replaced
+atomically. Raw measurements append to `~/.local/state/loadgate/runs.log`
+and are folded into the ledger by `loadgate hook post` and by `loadgate
+ledger`. The directory follows `$XDG_STATE_HOME`, and `$LOADGATE_STATE_DIR`
+overrides it (used by tests and trials).
+
+The ledger records how many bytes of `runs.log` it has folded, so a fold
+reads only what is new. A lock file in the same directory serialises
+folds; appends take it shared, so a fold never reads half a line and can
+rotate the log (to `runs.log.1`, once it passes 8 MB). A command whose
+segments are all trivial is logged but gets no ledger entry. The class is
+not stored; it is computed from the kept runs and the current thresholds
+whenever the ledger is read.
+
+Per signature it holds the last 8 runs (CPU seconds, wall seconds, date)
+and a derived class:
+
+- **heavy**: 90th-percentile CPU seconds at least `heavy_cpu_seconds`
+  (default 120) and average cores at least `heavy_cores` (default 3).
+- **saturating**: heavy, and average cores at least `saturate_cores`. (A
+  short burst on every core is not saturating; it must also reach the
+  heavy thresholds.)
+- **light**: otherwise.
+
+"Average cores" is total CPU seconds over total wall seconds across the
+kept runs. It is weighted by time, so quick filtered runs do not hide one
+full sweep. The 90th percentile is nearest-rank; with 8 runs that is the
+largest.
+
+Entries not seen for 30 days are dropped. A seed file shipped with loadgate
+marks a few obvious signatures heavy before any measurement exists
+(`dotnet test`, `cargo test`, `godot --headless`, `pytest -n`). A
+repository may add its own in `.loadgate.toml` at its root, which can also
+mark a signature as always light:
+
+```toml
+heavy = ["tools/full-sweep"]
+light = ["cargo test"]
+```
+
+Strongest first: the repository's `light` list; measurements, once a
+signature has 3 kept runs; the repository's `heavy` list and the seed
+list; measurements from fewer runs. So a seed is cleared by three light
+runs, an unlisted command is classed from its first run, and `light`
+overrides everything. A seeded signature whose first runs already fill the
+machine is reported as saturating. A repository file that cannot be parsed
+is ignored by the gate. A `ledger.json` that exists but cannot be read
+makes the gate allow everything, seeds included; a missing one is an empty
+ledger, and the seeds apply.
+
+A denied seeded command that is rerun through `loadgate capped` or the
+offload command is recorded under that wrapper's signature, so the seed is
+cleared only by runs made directly, while the machine is not loaded.
+
+`loadgate ledger` prints the table; `loadgate ledger forget SIGNATURE`
+removes an entry. The owner must be able to see why a command was denied.
+
+## The capped runner
+
+`loadgate capped [--cores N] -- CMD` runs the command locally at `nice 19`
+inside a transient systemd scope with a CPU quota of N cores (default 4).
+It streams output and returns the command's exit status. It is the fallback
+when nothing remote is available and for work that must stay local but
+should not take the whole machine.
+
+## The backstop
+
+The gate cannot catch the first run of an unknown heavy command. The
+backstop makes that run slow instead of harmful.
+
+Facts on this machine: every Claude session started from tmux lives in its
+own scope under `user@1000.service/app.slice` (for example
+`tmux-spawn-<uuid>.scope`), and the `cpu` controller is delegated to the
+user manager, so per-slice CPU settings work without root.
+
+Design: a user slice `agents.slice` with a low `CPUWeight` (default 20,
+against 100 for everything else). A weight only matters under contention:
+on an idle machine agents still get every core, and when the desktop wants
+CPU it wins. Agent sessions are started inside that slice
+(`systemd-run --user --scope --slice=agents.slice claude ...`, behind a
+shell wrapper so the owner types the same thing as today). An optional
+`AllowedCPUs` setting can reserve cores for the desktop outright.
+
+`loadgate install-backstop` writes the slice unit and prints the wrapper;
+it changes nothing else. This part has no dependency on the gate or on
+Vapula and can ship first.
+
+## Configuration
+
+`~/.config/loadgate/config.toml`:
+
+```toml
+load_threshold     = 24          # 1-minute load average; deny heavy commands at or above this
+heavy_cpu_seconds  = 120
+heavy_cores        = 3
+saturate_cores     = 12          # default: 0.75 × cores; advisory only, never a deny by itself
+offload_command    = "vapula run --"   # omit to suggest only `loadgate capped`
+capped_cores       = 4
+```
+
+Hook registration in `~/.claude/settings.json` (user level, so it applies
+to every project and to subagents): `PreToolUse` with matcher `Bash`
+running `loadgate hook pre`, and `PostToolUse` plus `PostToolUseFailure`
+with matcher `Bash` running `loadgate hook post`. `loadgate install` prints
+the JSON to add; it does not edit the settings file itself.
+
+## The seam with Vapula
+
+The whole interface is the `offload_command` string and three exit codes
+that `vapula run` reserves for "the infrastructure failed, not your
+command" (defined in the Vapula spec). loadgate does not call Vapula, read
+its token, or know its hosts.
+
+## Other harnesses
+
+Version 1 targets Claude Code. Codex, OpenCode and Antigravity sessions on
+this machine are not gated; the backstop still covers them if they are
+started in `agents.slice`. Adapters for them are later work.
+
+## Verified by experiment
+
+Spike of 2026-11-13 (bead lg-dr6.3): Claude Code 2.1.325, headless
+sessions (`claude -p --dangerously-skip-permissions --setting-sources
+project`, Haiku 5.5) in a scratch directory with its own
+`.claude/settings.json`, zsh as the shell.
+
+| Question | Answer | Evidence |
+|---|---|---|
+| Is a `PreToolUse` deny honoured in bypass mode? | Yes. | Hook input had `"permission_mode":"bypassPermissions"`; the command `echo DENYME-ran > denied-proof.txt` was denied and the file was never created; the session result listed the call under `permission_denials`. |
+| Is `tool_use_id` the same in `PreToolUse` and `PostToolUse`? | Yes, and in `PostToolUseFailure`. | Three calls, three matching ids in the two hook logs (for example `toolu_01J22WNov3ERDCwe1yzCFLFu` before and after `echo ADVISEME-one`). |
+| What does the model see for a JSON deny? | A tool result with `is_error: true` and content `PreToolUse:Bash hook error: <permissionDecisionReason>`. | Tool result in the session stream. |
+| Can an allowing hook attach context? | Yes: `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","additionalContext":"…"}}`. The model sees `PreToolUse:Bash hook additional context: <text>`; the command's own output is unchanged. | The model quoted the line back; the tool result was the plain command output. |
+| Which meter mechanism? | The `CLAUDE_CODE_SHELL_PREFIX` wrapper. | Below. |
+
+Shell prefix checks, with zsh:
+
+- **Does not loop on hooks.** Hook commands do go through the wrapper (one
+  argument, the hook command), and ran normally when passed to
+  `exec /bin/sh -c`.
+- **Does not disturb stdio MCP start-up.** A test stdio server went through
+  the wrapper, reported `connected`, and answered a tool call.
+- **Exit status preserved.** `sh -c "exit 5"` gave the model `Exit code 5`
+  and fired `PostToolUseFailure`.
+- **`cd` preserved.** `mkdir -p sub && cd sub` then `pwd` in the next call
+  printed `…/sub`. (A `cd` to a directory outside the session's working
+  directories is reset by Claude Code itself, with or without the prefix.)
+- **Same shell.** `ps -o args= -p $$` inside a call shows `/usr/bin/zsh -c
+  source …snapshot-zsh…` both with and without the prefix, provided the
+  wrapper runs the invocation with `zsh -c`.
+- **CPU is measurable.** Three one-second busy loops in one call: the
+  wrapper recorded 2.95 s user and 0.03 s system for children over 1.02 s
+  of wall time; `PostToolUse` reported `duration_ms` 1149 for the same
+  call.
+- **Joinable.** The wrapper sees `CLAUDE_CODE_SESSION_ID`, equal to the
+  hooks' `session_id`, and the command text inside the invocation. It does
+  not see `tool_use_id`.
+- **Background commands** pass through the wrapper and are recorded when
+  they end (2.02 s wall for `sleep 2; echo bg-done`).
+- **Settings `env` block works** for setting the prefix.
+
+Hook input fields seen: `PostToolUse` carries `tool_response` (`stdout`,
+`stderr`, `interrupted`) and `duration_ms`; `PostToolUseFailure` carries
+`error` (for example `Exit code 3`), `is_interrupt` and `duration_ms`.
+All three events carry `session_id`, `cwd`, `permission_mode`,
+`tool_input.command` and `tool_use_id`.
+
+## Build order
+
+1. Backstop (`agents.slice`, wrapper). Independent; protects the desktop on
+   day one.
+2. Spike: bypass-mode deny, and the meter mechanism.
+3. Meter and ledger, recording only. Run for a few days and read the ledger
+   before any command is denied.
+4. Gate, deny path, override, `loadgate capped`.
+5. Seed file and per-repository `.loadgate.toml`.
+
+Each step ends with a test the owner can run by hand. For the gate that is:
+start a CPU burner that holds load above the threshold, run a seeded heavy
+command in a Claude session, and see the one-line deny with the rewritten
+command; stop the burner and see the same command allowed.
+
+## Open questions for the owner
+
+- Tune `load_threshold` after the recording-only period (build step 3).
+- Should a denied command count against the agent in any report, or is the
+  log enough?
+
+## Repository
+
+`/data/fast/Projects/Tech/AI/loadgate`, a git repository with a beads
+workspace (epic lg-dr6).

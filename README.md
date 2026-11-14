@@ -1,0 +1,281 @@
+# loadgate
+
+Keeps heavy agent commands off a busy workstation. It sits in front of
+Claude Code's Bash tool; when a command is known to be heavy and the machine
+is already loaded, it refuses the command and tells the agent how to rerun
+it elsewhere. It learns which commands are heavy by measuring them.
+
+The design and its decisions are in [docs/design.md](docs/design.md).
+
+Status: the backstop, the capped runner, the meter, the ledger and the gate
+work. The gate acts only when its `PreToolUse` hook is registered.
+
+## Build
+
+Needs Rust and cargo (developed with 1.99).
+
+```bash
+cargo build --release
+./target/release/loadgate --help
+```
+
+## Install
+
+```bash
+cargo install --path .
+```
+
+This puts `loadgate` in `~/.cargo/bin`.
+
+## Test
+
+```bash
+cargo test
+```
+
+The full check for a change:
+
+```bash
+cargo test && cargo build --release && ./target/release/loadgate --help
+```
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `loadgate hook pre` | `PreToolUse` hook for the Bash tool |
+| `loadgate hook post` | `PostToolUse` hook for the Bash tool |
+| `loadgate ledger` | Print measured command costs and their classes |
+| `loadgate ledger forget SIGNATURE` | Remove a signature from the ledger |
+| `loadgate shell INVOCATION` | Meter one shell invocation; this is what `CLAUDE_CODE_SHELL_PREFIX` points at |
+| `loadgate capped [--cores N] -- CMD` | Run CMD locally at low priority on a few cores |
+| `loadgate install [--apply [--record-only]]` | Print, or make, the Claude Code settings changes |
+| `loadgate install-backstop [--max-cores N] [--cpu-weight N] [--allowed-cpus LIST]` | Write the `agents.slice` unit and print the session wrapper |
+
+## Setting it up
+
+```bash
+cargo install --path .
+loadgate install --apply --record-only   # measure only
+loadgate install --apply                 # measure and deny
+```
+
+`--apply` creates the `loadgate-shell` link beside the binary and merges
+the hooks and the shell prefix into `~/.claude/settings.json`. Everything
+already in that file is kept, and the old file is saved beside it as
+`settings.json.before-loadgate-<time>`. It is safe to repeat, and switching
+between the two modes is the same command with or without `--record-only`.
+Sessions that are already running pick the change up too.
+
+`loadgate install` with no option changes nothing and prints the same
+steps to do by hand, with a sample `config.toml`. The sections below
+explain each part.
+
+## Recording
+
+Recording measures the CPU every Bash tool call uses and keeps a ledger of
+what each kind of command costs. It denies nothing.
+
+1. Install the binary and give it a second name. Claude Code's shell prefix
+   setting holds the path of one executable, and the binary meters when it
+   is started as `loadgate-shell`:
+
+   ```bash
+   cargo install --path .
+   ln -s ~/.cargo/bin/loadgate ~/.cargo/bin/loadgate-shell
+   ```
+
+2. Add this to `~/.claude/settings.json` (merge it with what is there; use
+   full paths, `~` is not expanded):
+
+   ```json
+   {
+     "env": {
+       "CLAUDE_CODE_SHELL_PREFIX": "/home/YOU/.cargo/bin/loadgate-shell"
+     },
+     "hooks": {
+       "PostToolUse": [
+         {"matcher": "Bash", "hooks": [{"type": "command", "command": "/home/YOU/.cargo/bin/loadgate hook post"}]}
+       ],
+       "PostToolUseFailure": [
+         {"matcher": "Bash", "hooks": [{"type": "command", "command": "/home/YOU/.cargo/bin/loadgate hook post"}]}
+       ]
+     }
+   }
+   ```
+
+   To try it in one project first, put the same block in that project's
+   `.claude/settings.json`.
+
+3. Start a new Claude Code session, let it run a few commands, then:
+
+   ```bash
+   loadgate ledger
+   ```
+
+   ```
+   CLASS  FROM      P90 CPU s  CORES  RUNS  LAST CPU / WALL s  LAST RUN          SIGNATURE   REPOSITORY
+   heavy  measured        140    7.0     1  140 / 20.0         2026-11-13 20:21  tools/burn  /home/you/project
+   ```
+
+How it works: Claude Code starts `loadgate-shell` in place of the shell for
+each Bash tool call. It runs the call in your shell as before, measures CPU
+and wall time, and appends one line to `runs.log`. Hook commands and MCP
+servers pass through unmeasured. The post hook merges new lines into
+`ledger.json`. Commands made only of trivial steps (`cd`, `ls`, `echo`,
+`git status`, ...) are logged but get no ledger entry.
+
+Files are in `~/.local/state/loadgate/` (or `$XDG_STATE_HOME/loadgate`, or
+`$LOADGATE_STATE_DIR`): `runs.log` holds every measurement, `ledger.json`
+the last 8 runs per signature. Entries not seen for 30 days are dropped.
+
+Measured cost on a 16-core machine at load 33: the wrapper adds about 1 ms
+to a Bash call, and each hook takes 4 ms (median) to 8 ms (95th percentile).
+
+If recording ever gets in the way, remove the `env` entry; nothing else
+depends on it.
+
+## The gate
+
+The gate is the `PreToolUse` hook. Add it beside the recording hooks:
+
+```json
+"PreToolUse": [
+  {"matcher": "Bash", "hooks": [{"type": "command", "command": "/home/YOU/.cargo/bin/loadgate hook pre"}]}
+]
+```
+
+For each Bash tool call it looks the command up in the ledger:
+
+| Ledger says | Machine | Result |
+|---|---|---|
+| unknown or light | any | allowed |
+| heavy | not loaded | allowed |
+| heavy | loaded | denied |
+| saturating | not loaded | allowed, with a one-line note to the agent |
+| saturating | loaded | denied |
+
+"Loaded" means the 1-minute load average is at `load_threshold` (default
+24), or twice that many tasks are runnable right now. Nothing is ever
+denied on an idle machine.
+
+A deny is one line that the agent reads as the tool's result:
+
+```
+loadgate: `dotnet test` used 8 cores for 11 min in its heaviest of 2 recorded runs and this machine is busy (load 31, limit 24). Rerun as: vapula run -- dotnet test tests/Foo (must run here? prefix with LOADGATE=local)
+```
+
+- With no `offload_command` configured, the suggestion is
+  `loadgate capped -- ...`.
+- A compound command is suggested as `... sh -c '<command>'`, because a
+  prefix would only reach its first part.
+- `LOADGATE=local dotnet test ...` is always allowed. Use it for work that
+  needs the local display, GPU or devices.
+- Commands that start with the offload command, `loadgate` or `ssh` are
+  always allowed.
+- If the hook cannot read its input, configuration, ledger or the load, it
+  allows the command and prints nothing.
+
+Denies, overrides and advisories are appended to `gate.log` in the state
+directory, one JSON object per line.
+
+Measured on a 16-core machine at load 32: the hook takes 4.0 ms (median)
+and 5.8 ms (95th percentile) for an unknown command, and 4.3 ms and 6.5 ms
+for a deny. A process that only starts and exits takes 3.2 ms and 5.1 ms
+there. The budget is 15 ms at the 95th percentile.
+
+## Seeds and per-repository rules
+
+Four signatures are heavy before they have ever been measured: `dotnet
+test`, `cargo test`, `godot --headless` and `pytest -n`. Once one of them
+has 3 measured runs in a repository, the measurements decide.
+
+A repository can set its own rules in `.loadgate.toml` at its root (the
+main worktree's root, when worktrees are used):
+
+```toml
+# Heavy here until measured 3 times, like a seed.
+heavy = ["tools/full-sweep"]
+# Never denied here, whatever was measured.
+light = ["cargo test"]
+```
+
+Each item is a signature as `loadgate ledger` prints it. Strongest first:
+the `light` list, then 3 or more measured runs, then the `heavy` list and
+the seeds, then fewer measured runs. A file that cannot be parsed is
+ignored, and `loadgate ledger` run in that repository says so.
+
+The `FROM` column of `loadgate ledger` shows which of these gave each
+entry its class: `measured`, `seed` or `repository file`.
+
+## The backstop
+
+```bash
+loadgate install-backstop
+```
+
+writes `~/.config/systemd/user/agents.slice` with `CPUWeight=20`, reloads
+the systemd user manager, and prints a `claude` shell function to add to
+your shell rc file. Sessions started through that function run inside the
+slice. Under contention they yield CPU to the desktop; on an idle machine
+they still get every core. The command edits no other file and needs no
+root.
+
+- `--cpu-weight N` sets another weight (1 to 10000; desktop applications
+  have 100).
+- `--allowed-cpus 0-11` also confines agent sessions to those cores. This
+  needs the `cpuset` controller delegated to the user manager, which takes
+  a one-time root change; the command says so when it is missing.
+
+To check it by hand: start a session through the function, then
+
+```bash
+cat /proc/<claude pid>/cgroup        # contains agents.slice
+systemd-cgtop                        # under load, agents.slice gets the smaller share
+```
+
+To remove it: delete the unit file and the function, then run
+`systemctl --user daemon-reload`.
+
+### Hard cap
+
+`CPUWeight` alone is weak: in a test, a burner inside the slice still took
+6 to 7 of 16 cores from busy applications. `--max-cores N` adds
+`CPUQuota`, so all agent sessions together never use more CPU time than N
+cores, even on an idle machine:
+
+```bash
+loadgate install-backstop --max-cores 8
+```
+
+Measured: 16 busy loops inside the slice used 7.9 cores. Sessions only
+count if they are started inside the slice, so every way of starting one
+(the `claude` function above, aliases, launchers) has to go through
+`systemd-run --user --scope --slice=agents.slice`.
+
+## The capped runner
+
+```bash
+loadgate capped -- dotnet test            # at most capped_cores (default 4)
+loadgate capped --cores 2 -- cargo build  # at most 2 cores
+```
+
+runs the command at `nice 19` inside a transient systemd scope with a CPU
+quota of that many cores. Output streams as usual, Ctrl-C and other signals
+reach the command, and the exit status is the command's own. A compound
+command needs a shell: `loadgate capped -- sh -c 'make && make test'`.
+
+## Configuration
+
+`~/.config/loadgate/config.toml` (or `$XDG_CONFIG_HOME/loadgate/config.toml`;
+`$LOADGATE_CONFIG` names another file).
+A missing file, or a missing key, means the default.
+
+```toml
+load_threshold     = 24          # 1-minute load average; deny heavy commands at or above this
+heavy_cpu_seconds  = 120
+heavy_cores        = 3
+saturate_cores     = 12          # default: 0.75 × cores; advisory only
+offload_command    = "vapula run --"   # omit to suggest only `loadgate capped`
+capped_cores       = 4
+```

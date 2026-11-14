@@ -1,0 +1,179 @@
+//! End-to-end checks of the meter wrapper, the post hook and the ledger
+//! command, run against the built binary with a scratch state directory.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+const BINARY: &str = env!("CARGO_BIN_EXE_loadgate");
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("loadgate-e2e-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn loadgate(state: &Path, args: &[&str]) -> Output {
+    Command::new(BINARY)
+        .args(args)
+        .env("LOADGATE_STATE_DIR", state)
+        .env("XDG_CONFIG_HOME", state.join("no-config"))
+        .env("SHELL", "/bin/sh")
+        .env("CLAUDE_CODE_SESSION_ID", "test-session")
+        .current_dir(state)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+/// The text Claude Code passes for a Bash tool call running `command`.
+fn invocation(state: &Path, command: &str) -> String {
+    format!(
+        "true && eval '{}' < /dev/null && pwd -P >| {}/claude-test-cwd",
+        command.replace('\'', "'\"'\"'"),
+        state.display()
+    )
+}
+
+fn runs(state: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(state.join("runs.log"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn shell_runs_the_command_and_records_cpu() {
+    let state = scratch("cpu");
+    // Two busy loops of about half a second each.
+    let burn = "for i in 1 2; do timeout 0.5 sh -c 'while :; do :; done' & done; wait; echo burned; exit 5";
+    let output = loadgate(&state, &["shell", &invocation(&state, burn)]);
+    assert_eq!(output.status.code(), Some(5));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "burned\n");
+
+    let records = runs(&state);
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    assert_eq!(record["cmd"], burn);
+    assert_eq!(record["status"], 5);
+    assert_eq!(record["session"], "test-session");
+    assert_eq!(record["target"], "sh -c");
+    let cpu = record["user"].as_f64().unwrap() + record["sys"].as_f64().unwrap();
+    let wall = record["wall"].as_f64().unwrap();
+    assert!(cpu > 0.3 && cpu < 3.0, "cpu {cpu}");
+    assert!(wall > 0.4 && wall < 10.0, "wall {wall}");
+    std::fs::remove_dir_all(&state).unwrap();
+}
+
+#[test]
+fn shell_keeps_the_working_directory_bookkeeping() {
+    let state = scratch("cwd");
+    std::fs::create_dir_all(state.join("sub")).unwrap();
+    let output = loadgate(&state, &["shell", &invocation(&state, "cd sub")]);
+    assert_eq!(output.status.code(), Some(0));
+    let saved = std::fs::read_to_string(state.join("claude-test-cwd")).unwrap();
+    assert!(saved.trim().ends_with("/sub"), "{saved}");
+    std::fs::remove_dir_all(&state).unwrap();
+}
+
+#[test]
+fn shell_passes_other_command_lines_through_unrecorded() {
+    let state = scratch("pass");
+    let output = loadgate(&state, &["shell", "echo hook-ran; exit 3"]);
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "hook-ran\n");
+    assert!(runs(&state).is_empty());
+    std::fs::remove_dir_all(&state).unwrap();
+}
+
+#[test]
+fn shell_works_under_the_link_name() {
+    let state = scratch("link");
+    let link = state.join("loadgate-shell");
+    std::os::unix::fs::symlink(BINARY, &link).unwrap();
+    let output = Command::new(&link)
+        .arg(invocation(&state, "echo via-link"))
+        .env("LOADGATE_STATE_DIR", &state)
+        .env("SHELL", "/bin/sh")
+        .current_dir(&state)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "via-link\n");
+    assert_eq!(runs(&state).len(), 1);
+    std::fs::remove_dir_all(&state).unwrap();
+}
+
+#[test]
+fn shell_reports_death_by_signal_as_128_plus_signal() {
+    let state = scratch("signal");
+    let output = loadgate(&state, &["shell", &invocation(&state, "kill -TERM $$")]);
+    assert_eq!(output.status.code(), Some(143));
+    assert_eq!(runs(&state)[0]["status"], 143);
+    std::fs::remove_dir_all(&state).unwrap();
+}
+
+#[test]
+fn shell_still_runs_the_command_when_the_state_directory_is_unusable() {
+    let state = scratch("broken");
+    std::fs::write(state.join("blocker"), "a file, not a directory").unwrap();
+    let output = Command::new(BINARY)
+        .args(["shell", &invocation(&state, "echo still-ran; exit 4")])
+        .env("LOADGATE_STATE_DIR", state.join("blocker").join("state"))
+        .env("SHELL", "/bin/sh")
+        .current_dir(&state)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "still-ran\n");
+    assert!(output.stderr.is_empty());
+    std::fs::remove_dir_all(&state).unwrap();
+}
+
+#[test]
+fn hooks_are_silent_and_post_folds_into_the_ledger() {
+    let state = scratch("hooks");
+    loadgate(&state, &["shell", &invocation(&state, "tools/thing --x 2>/dev/null; true")]);
+    loadgate(&state, &["shell", &invocation(&state, "echo only-trivial")]);
+
+    for hook in ["pre", "post"] {
+        let output = loadgate(&state, &["hook", hook]);
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    }
+    let ledger: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(state.join("ledger.json")).unwrap()).unwrap();
+    let entries = ledger["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["signature"], "tools/thing");
+
+    let table = loadgate(&state, &["ledger"]);
+    let text = String::from_utf8_lossy(&table.stdout);
+    assert!(text.contains("light") && text.contains("tools/thing"), "{text}");
+    assert!(text.contains("Last metered command:"));
+
+    let forgot = loadgate(&state, &["ledger", "forget", "tools/thing"]);
+    assert_eq!(forgot.status.code(), Some(0));
+    assert_eq!(loadgate(&state, &["ledger", "forget", "tools/thing"]).status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&loadgate(&state, &["ledger"]).stdout).contains("The ledger is empty"));
+    std::fs::remove_dir_all(&state).unwrap();
+}
+
+#[test]
+fn hooks_exit_zero_when_the_state_directory_is_unusable() {
+    let state = scratch("hook-broken");
+    std::fs::write(state.join("blocker"), "x").unwrap();
+    for hook in ["pre", "post"] {
+        let output = Command::new(BINARY)
+            .args(["hook", hook])
+            .env("LOADGATE_STATE_DIR", state.join("blocker").join("state"))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    }
+    std::fs::remove_dir_all(&state).unwrap();
+}

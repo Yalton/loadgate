@@ -1,0 +1,196 @@
+//! loadgate: keep heavy agent commands off a busy workstation.
+//! The contract is docs/design.md.
+
+mod backstop;
+mod capped;
+mod config;
+mod gate;
+mod hook;
+mod install;
+mod ledger;
+mod meter;
+mod seed;
+mod signature;
+
+use std::process::ExitCode;
+
+const HELP: &str = "\
+loadgate: keep heavy agent commands off a busy workstation
+
+Usage: loadgate <command>
+
+Commands:
+  hook pre              PreToolUse hook for the Bash tool (reads JSON on stdin)
+  hook post             PostToolUse hook for the Bash tool (reads JSON on stdin)
+  ledger                Print measured command costs and their classes
+  ledger forget SIGNATURE
+                        Remove a signature from the ledger
+  shell INVOCATION      Meter one shell invocation (for CLAUDE_CODE_SHELL_PREFIX;
+                        also runs when started under the name loadgate-shell)
+  capped [--cores N] -- CMD
+                        Run CMD locally at low priority on a few cores
+  install               Print the hook settings to add to Claude Code
+  install-backstop [--cpu-weight N] [--allowed-cpus LIST] [--force]
+                        Write the agents.slice unit and print the session wrapper
+
+Options:
+  -h, --help            Show this help
+  -V, --version         Show the version
+
+Configuration: ~/.config/loadgate/config.toml (a missing file means defaults)
+";
+
+#[derive(Debug, PartialEq)]
+enum Command {
+    Help,
+    Version,
+    Shell,
+    HookPre,
+    HookPost,
+    Ledger,
+    Capped,
+    Install,
+    InstallBackstop,
+}
+
+fn parse(args: &[String]) -> Result<Command, String> {
+    let first = match args.first() {
+        Some(first) => first.as_str(),
+        None => return Err("no command given".to_string()),
+    };
+    match first {
+        "-h" | "--help" | "help" => Ok(Command::Help),
+        "-V" | "--version" => Ok(Command::Version),
+        "hook" => match args.get(1).map(String::as_str) {
+            Some("pre") => Ok(Command::HookPre),
+            Some("post") => Ok(Command::HookPost),
+            Some(other) => Err(format!("unknown hook '{other}' (expected 'pre' or 'post')")),
+            None => Err("'hook' needs 'pre' or 'post'".to_string()),
+        },
+        "ledger" => Ok(Command::Ledger),
+        "shell" => Ok(Command::Shell),
+        "capped" => Ok(Command::Capped),
+        "install" => Ok(Command::Install),
+        "install-backstop" => Ok(Command::InstallBackstop),
+        other => Err(format!("unknown command '{other}'")),
+    }
+}
+
+/// True when the binary was started through a link named `loadgate-shell`,
+/// which is how CLAUDE_CODE_SHELL_PREFIX names it: that setting holds the
+/// path of one executable.
+fn started_as_shell_wrapper() -> bool {
+    std::env::args_os()
+        .next()
+        .and_then(|name| std::path::Path::new(&name).file_name().map(|name| name == "loadgate-shell"))
+        .unwrap_or(false)
+}
+
+/// The single invocation argument, kept as given even if it is not UTF-8.
+fn shell_wrapper(arguments: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
+    let invocation: Vec<String> = arguments.map(|argument| argument.to_string_lossy().into_owned()).collect();
+    match invocation.as_slice() {
+        [single] => ExitCode::from(meter::shell(single)),
+        _ => {
+            eprintln!("loadgate shell: expected exactly one argument, the shell invocation");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    if started_as_shell_wrapper() {
+        return shell_wrapper(std::env::args_os().skip(1));
+    }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match parse(&args) {
+        Ok(Command::Help) => {
+            print!("{HELP}");
+            ExitCode::SUCCESS
+        }
+        Ok(Command::Version) => {
+            println!("loadgate {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        Ok(Command::Shell) => shell_wrapper(std::env::args_os().skip(2)),
+        // The hooks fail open and stay silent: they print nothing and exit
+        // 0 whatever happens, so a registered hook can never block work.
+        Ok(Command::HookPre) => {
+            hook::pre();
+            ExitCode::SUCCESS
+        }
+        Ok(Command::HookPost) => {
+            hook::post();
+            ExitCode::SUCCESS
+        }
+        Ok(Command::Ledger) => ExitCode::from(ledger::command(&args[1..])),
+        Ok(Command::Capped) => match capped::run(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("loadgate capped: {err}");
+                match err {
+                    capped::Error::Usage(_) => ExitCode::from(2),
+                    // 126: the command could not be started, as a shell reports it.
+                    _ => ExitCode::from(126),
+                }
+            }
+        },
+        Ok(Command::Install) => ExitCode::from(install::command(&args[1..])),
+        Ok(Command::InstallBackstop) => match backstop::run(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("loadgate install-backstop: {err}");
+                match err {
+                    backstop::Error::Usage(_) => ExitCode::from(2),
+                    _ => ExitCode::from(1),
+                }
+            }
+        },
+        Err(message) => {
+            eprintln!("loadgate: {message}\n\n{HELP}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(words: &[&str]) -> Vec<String> {
+        words.iter().map(|word| word.to_string()).collect()
+    }
+
+    #[test]
+    fn every_subcommand_parses() {
+        assert_eq!(parse(&args(&["hook", "pre"])), Ok(Command::HookPre));
+        assert_eq!(parse(&args(&["hook", "post"])), Ok(Command::HookPost));
+        assert_eq!(parse(&args(&["ledger"])), Ok(Command::Ledger));
+        assert_eq!(parse(&args(&["shell", "true"])), Ok(Command::Shell));
+        assert_eq!(parse(&args(&["capped", "--", "true"])), Ok(Command::Capped));
+        assert_eq!(parse(&args(&["install"])), Ok(Command::Install));
+        assert_eq!(parse(&args(&["install-backstop"])), Ok(Command::InstallBackstop));
+    }
+
+    #[test]
+    fn help_and_version_flags_parse() {
+        assert_eq!(parse(&args(&["--help"])), Ok(Command::Help));
+        assert_eq!(parse(&args(&["-h"])), Ok(Command::Help));
+        assert_eq!(parse(&args(&["--version"])), Ok(Command::Version));
+    }
+
+    #[test]
+    fn bad_input_is_an_error() {
+        assert!(parse(&args(&[])).is_err());
+        assert!(parse(&args(&["hook"])).is_err());
+        assert!(parse(&args(&["hook", "sideways"])).is_err());
+        assert!(parse(&args(&["frobnicate"])).is_err());
+    }
+
+    #[test]
+    fn help_lists_every_subcommand() {
+        for name in ["hook pre", "hook post", "ledger", "capped", "install", "install-backstop"] {
+            assert!(HELP.contains(name), "help is missing '{name}'");
+        }
+    }
+}

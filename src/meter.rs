@@ -1,0 +1,265 @@
+//! The meter: `loadgate shell INVOCATION`, set as Claude Code's
+//! `CLAUDE_CODE_SHELL_PREFIX`. See docs/design.md section "The meter".
+//!
+//! Claude Code starts the prefix with one argument for every Bash tool
+//! call, hook command and stdio MCP server. Bash tool calls are run in the
+//! user's shell and measured; everything else is handed to `/bin/sh`
+//! untouched. Measuring must never change or lose the command: every
+//! failure in the bookkeeping is swallowed.
+
+use crate::config::Config;
+use crate::ledger::{self, Record};
+use crate::signature;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::Command;
+use std::sync::atomic::{AtomicI32, Ordering};
+
+/// Every Bash tool invocation ends by saving the working directory:
+/// `... && eval '<command>' < /dev/null && pwd -P >| /tmp/claude-1a2b-cwd`.
+const EVAL_MARKER: &str = " && eval ";
+const TAIL_MARKER: &str = " < /dev/null && pwd -P >| ";
+const TAIL_END: &str = "-cwd";
+
+const MAX_RECORDED_COMMAND: usize = 2000;
+
+/// The agent's command inside a Bash tool invocation; None when the text is
+/// something else (a hook command, an MCP server command line).
+pub fn tool_command(invocation: &str) -> Option<String> {
+    if !invocation.ends_with(TAIL_END) {
+        return None;
+    }
+    let tail = invocation.rfind(TAIL_MARKER)?;
+    // The first `eval` and the last tail: the command itself may contain
+    // either marker, the text before it does not.
+    let eval = invocation[..tail].find(EVAL_MARKER)?;
+    unquote(&invocation[eval + EVAL_MARKER.len()..tail])
+}
+
+/// Undo shell quoting of one word: `'it'"'"'s'` gives `it's`.
+fn unquote(word: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = word.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => loop {
+                match chars.next()? {
+                    '\'' => break,
+                    inner => out.push(inner),
+                }
+            },
+            '"' => loop {
+                match chars.next()? {
+                    '"' => break,
+                    '\\' => match chars.next()? {
+                        escaped @ ('"' | '\\' | '$' | '`') => out.push(escaped),
+                        '\n' => {}
+                        other => {
+                            out.push('\\');
+                            out.push(other);
+                        }
+                    },
+                    inner => out.push(inner),
+                }
+            },
+            '\\' => out.push(chars.next()?),
+            // An unquoted space would mean more than one word: not the shape
+            // Claude Code writes.
+            ' ' | '\t' | '\n' => return None,
+            other => out.push(other),
+        }
+    }
+    Some(out)
+}
+
+fn children_cpu() -> (f64, f64) {
+    // SAFETY: getrusage fills the zeroed struct it is given.
+    let usage = unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        if libc::getrusage(libc::RUSAGE_CHILDREN, &mut usage) != 0 {
+            return (0.0, 0.0);
+        }
+        usage
+    };
+    let seconds = |time: libc::timeval| time.tv_sec as f64 + time.tv_usec as f64 / 1e6;
+    (seconds(usage.ru_utime), seconds(usage.ru_stime))
+}
+
+static CHILD: AtomicI32 = AtomicI32::new(0);
+
+/// Pass a signal sent to the wrapper on to the command. A signal from the
+/// terminal (Ctrl-C) already reaches the whole foreground group, so only
+/// signals sent by a process are forwarded.
+extern "C" fn forward(signal: libc::c_int, info: *mut libc::siginfo_t, _context: *mut libc::c_void) {
+    let child = CHILD.load(Ordering::Relaxed);
+    // SAFETY: the kernel passes a valid siginfo; kill is async-signal-safe.
+    unsafe {
+        if child > 0 && !info.is_null() && (*info).si_code <= 0 {
+            libc::kill(child, signal);
+        }
+    }
+}
+
+fn forward_signals() {
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
+        // SAFETY: installs a handler that only calls kill.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = forward as *const () as usize;
+            action.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
+    }
+}
+
+/// Replace this process with `/bin/sh -c INVOCATION`. Returns only if that
+/// fails, with the exit code to use.
+fn pass_through(invocation: &str) -> u8 {
+    let err = Command::new("/bin/sh").arg("-c").arg(invocation).exec();
+    eprintln!("loadgate shell: cannot run /bin/sh: {err}");
+    127
+}
+
+struct Measured<'a> {
+    command: &'a str,
+    cwd: Option<std::path::PathBuf>,
+    start: f64,
+    wall: f64,
+    user: f64,
+    sys: f64,
+    status: i32,
+}
+
+fn record(measured: &Measured) -> Option<()> {
+    let dir = ledger::state_dir()?;
+    let root = measured.cwd.as_deref().and_then(signature::repository_root);
+    let options = signature::Options {
+        offload_command: Config::load().ok().and_then(|config| config.offload_command),
+        extra_trivial: Vec::new(),
+        root: root.clone(),
+    };
+    let analysis = signature::analyze(measured.command, &options);
+    let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+    let record = Record {
+        t: measured.start,
+        session: std::env::var("CLAUDE_CODE_SESSION_ID").ok(),
+        cwd: measured.cwd.as_deref().map(text),
+        root: root.as_deref().map(text),
+        cmd: measured.command.chars().take(MAX_RECORDED_COMMAND).collect(),
+        target: analysis.credit_target().map(str::to_string),
+        wall: measured.wall,
+        user: measured.user,
+        sys: measured.sys,
+        status: measured.status,
+    };
+    ledger::append(&dir, &record).ok()
+}
+
+/// `loadgate shell INVOCATION`. Returns the exit code for this process.
+pub fn shell(invocation: &str) -> u8 {
+    let command = match tool_command(invocation) {
+        Some(command) => command,
+        None => return pass_through(invocation),
+    };
+    let shell = std::env::var_os("SHELL")
+        .filter(|shell| !shell.is_empty())
+        .unwrap_or_else(|| "/bin/sh".into());
+    let cwd = std::env::current_dir().ok();
+    let start = ledger::now();
+    let clock = std::time::Instant::now();
+    let (user_before, sys_before) = children_cpu();
+
+    let mut child = match Command::new(&shell).arg("-c").arg(invocation).spawn() {
+        Ok(child) => child,
+        Err(_) => return pass_through(invocation),
+    };
+    CHILD.store(child.id() as i32, Ordering::Relaxed);
+    forward_signals();
+    let status = child.wait();
+    CHILD.store(0, Ordering::Relaxed);
+
+    let wall = clock.elapsed().as_secs_f64();
+    let (user_after, sys_after) = children_cpu();
+    let code = match &status {
+        Ok(status) => status
+            .code()
+            .or_else(|| status.signal().map(|signal| 128 + signal))
+            .unwrap_or(1),
+        Err(_) => 1,
+    };
+    let measured = Measured {
+        command: &command,
+        cwd,
+        start,
+        wall,
+        user: user_after - user_before,
+        sys: sys_after - sys_before,
+        status: code,
+    };
+    // Bookkeeping must not change the command's result, even if it panics.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| record(&measured)));
+    code as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Copied from a Claude Code 2.1.325 session with zsh (spike lg-dr6.3).
+    const PREAMBLE: &str = "source /home/u/.claude/shell-snapshots/snapshot-zsh-1794621324911-l6d5pb.sh 2>/dev/null || true && { \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true";
+
+    fn invocation(quoted: &str) -> String {
+        format!("{PREAMBLE} && eval {quoted} < /dev/null && pwd -P >| /data/fast/state/tmp/claude-87ad-cwd")
+    }
+
+    #[test]
+    fn meter_extracts_the_command_from_real_invocations() {
+        assert_eq!(tool_command(&invocation("pwd")).as_deref(), Some("pwd"));
+        assert_eq!(
+            tool_command(&invocation("'cd /tmp && echo one'")).as_deref(),
+            Some("cd /tmp && echo one")
+        );
+        assert_eq!(
+            tool_command(&invocation("'sh -c \"exit 5\"'")).as_deref(),
+            Some("sh -c \"exit 5\"")
+        );
+        assert_eq!(
+            tool_command(&invocation(
+                "'for i in 1 2; do timeout 1 sh -c \"while :; do :; done\" & done; wait; echo burned'"
+            ))
+            .as_deref(),
+            Some("for i in 1 2; do timeout 1 sh -c \"while :; do :; done\" & done; wait; echo burned")
+        );
+    }
+
+    #[test]
+    fn meter_unquotes_embedded_single_quotes_both_ways() {
+        assert_eq!(tool_command(&invocation("'echo '\"'\"'hi'\"'\"''")).as_deref(), Some("echo 'hi'"));
+        assert_eq!(tool_command(&invocation("'echo '\\''hi'\\'''")).as_deref(), Some("echo 'hi'"));
+        assert_eq!(tool_command(&invocation("\"echo \\$HOME \\\"x\\\"\"")).as_deref(), Some("echo $HOME \"x\""));
+        assert_eq!(tool_command(&invocation("'line one\nline two'")).as_deref(), Some("line one\nline two"));
+    }
+
+    #[test]
+    fn meter_a_command_that_mentions_the_markers_is_still_extracted_whole() {
+        let tricky = "echo a && eval b < /dev/null && pwd -P >| x-cwd";
+        let quoted = format!("'{tricky}'");
+        assert_eq!(tool_command(&invocation(&quoted)).as_deref(), Some(tricky));
+    }
+
+    #[test]
+    fn meter_other_command_lines_are_not_tool_calls() {
+        for other in [
+            "/home/u/hooks/pre.sh",
+            "python3 /home/u/mcp_ping.py",
+            "loadgate hook pre",
+            "",
+            "eval 'x' < /dev/null && pwd -P >| /tmp/claude-1-cwd", // no ` && eval `
+            "true && eval 'unterminated < /dev/null && pwd -P >| /tmp/claude-1-cwd",
+            "true && eval two words < /dev/null && pwd -P >| /tmp/claude-1-cwd",
+            "true && eval 'x' < /dev/null && pwd -P >| /tmp/claude-1-cwd; echo more",
+        ] {
+            assert_eq!(tool_command(other), None, "{other}");
+        }
+    }
+}
