@@ -470,9 +470,22 @@ command and a seeded `cargo test` under load:
   ("no longer supported ... migrate to the Antigravity suite"), so the
   adapter is unit-tested against the documented format only.
 
-Not yet checked for Codex and Antigravity: whether the "allow" that
-carries the rewrite also skips the harness's own approval prompt. The
-live tests ran with approvals off.
+Does the "allow" that carries the rewrite weaken the harness's own
+protections? Checked 2026-11-13 by running each harness headless with its
+protections on, once with `LOADGATE_OFF=1` and once with the hooks active:
+
+- Antigravity (`agy -p`, permissions on): the command needed the
+  "command" permission and was auto-denied in both runs. The hook's allow
+  does not grant the permission.
+- Codex (`codex exec`, `approval_policy="on-request"`, `workspace-write`):
+  a write outside the workspace failed with "Read-only file system" in
+  both runs. The hook's allow does not lift the sandbox. Codex's
+  interactive approval prompt cannot be raised in `codex exec`, so whether
+  the allow skips that prompt is still unchecked.
+
+`LOADGATE_OFF=1` in a harness's environment makes the before-hook do
+nothing (no deny, no rewrite); it is the switch for comparisons like
+these and for a session that must run without loadgate.
 
 ## Verified by experiment
 

@@ -94,6 +94,9 @@ it. The agent sees that rewritten command. Drop `--record-only` to also
 deny heavy commands under load. `docs/design.md`, "Other harnesses", has
 the formats and the open points.
 
+To run one session without loadgate's before-hook (no deny, no rewrite),
+start the harness with `LOADGATE_OFF=1` in its environment.
+
 ## Recording
 
 Recording measures the CPU every Bash tool call uses and keeps a ledger of
