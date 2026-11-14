@@ -84,9 +84,9 @@ loadgate install --apply --record-only --harness gemini
 | Harness | File changed | State |
 |---|---|---|
 | OpenCode | `~/.config/opencode/plugin/loadgate.ts` (a plugin) | verified in real sessions |
-| Codex | `~/.codex/hooks.json` | built, not yet run live; new hooks must be trusted in Codex with `/hooks` |
-| Antigravity | `~/.gemini/config/hooks.json` | built, not yet run live |
-| Gemini CLI | `~/.gemini/settings.json` | built, not yet run live |
+| Codex | `~/.codex/hooks.json` | verified in a real session; new hooks must be trusted in Codex with `/hooks` |
+| Antigravity | `~/.gemini/config/hooks.json` | verified in a real session |
+| Gemini CLI | `~/.gemini/settings.json` | built from the documented format; not run live |
 
 These harnesses have no shell-prefix setting, so their before-command hook
 rewrites each command to `loadgate metered '<command>'`, which measures

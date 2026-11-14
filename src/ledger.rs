@@ -229,12 +229,83 @@ impl Lock {
 pub fn append(dir: &Path, record: &Record) -> std::io::Result<()> {
     let mut line = serde_json::to_string(record).map_err(std::io::Error::other)?;
     line.push('\n');
-    let _lock = Lock::take(dir, false)?;
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("runs.log"))?;
-    file.write_all(line.as_bytes())
+    let direct = (|| {
+        let _lock = Lock::take(dir, false)?;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("runs.log"))?;
+        file.write_all(line.as_bytes())
+    })();
+    // A sandboxed harness (Codex workspace-write) cannot write to the state
+    // directory but can write to the temporary directory: leave the record
+    // there for the next fold, which runs outside the sandbox.
+    direct.or_else(|err| spool(dir, &line).map_err(|_| err))
+}
+
+/// Where records wait when the state directory is not writable. One
+/// directory per user and state directory.
+pub fn spool_dir(dir: &Path) -> PathBuf {
+    // FNV-1a of the state directory path keeps trial directories apart.
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in dir.as_os_str().as_encoded_bytes() {
+        hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
+    }
+    // SAFETY: getuid has no failure mode.
+    let uid = unsafe { libc::getuid() };
+    std::env::temp_dir().join(format!("loadgate-spool-{uid}-{hash:016x}"))
+}
+
+fn spool(dir: &Path, line: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let spool = spool_dir(dir);
+    if !spool.is_dir() {
+        std::fs::DirBuilder::new().mode(0o700).create(&spool)?;
+    }
+    let name = format!("{}-{}.json", std::process::id(), (now() * 1e6) as u64);
+    let temporary = spool.join(format!(".{name}.tmp"));
+    std::fs::write(&temporary, line)?;
+    std::fs::rename(&temporary, spool.join(name))
+}
+
+/// Move spooled records into `runs.log`. Called with the exclusive lock.
+fn collect_spool(dir: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let spool = spool_dir(dir);
+    // Only a directory this user owns: the temporary directory is shared.
+    // SAFETY: getuid has no failure mode.
+    let uid = unsafe { libc::getuid() };
+    match std::fs::symlink_metadata(&spool) {
+        Ok(metadata) if metadata.is_dir() && metadata.uid() == uid => {}
+        _ => return,
+    }
+    let entries = match std::fs::read_dir(&spool) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+            continue;
+        }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(_) => continue,
+        };
+        // One record per file; anything else is dropped.
+        let line = text.trim();
+        if serde_json::from_str::<Record>(line).is_ok() {
+            let appended = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("runs.log"))
+                .and_then(|mut file| file.write_all(format!("{line}\n").as_bytes()));
+            if appended.is_err() {
+                return; // keep the spool for a later fold
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
 fn read_ledger(dir: &Path) -> Ledger {
@@ -271,6 +342,7 @@ fn write_ledger(dir: &Path, ledger: &Ledger) -> std::io::Result<()> {
 /// `ledger.json`, and return the ledger.
 pub fn fold(dir: &Path, now: f64) -> std::io::Result<Ledger> {
     let _lock = Lock::take(dir, true)?;
+    collect_spool(dir);
     let mut ledger = read_ledger(dir);
     let log_path = dir.join("runs.log");
     let size = std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
@@ -569,6 +641,28 @@ mod tests {
     }
 
     const NOW: f64 = 1_800_000_000.0;
+
+    #[test]
+    fn ledger_record_is_spooled_when_the_state_directory_is_not_writable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("spool");
+        let _ = std::fs::remove_dir_all(spool_dir(&dir));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        append(&dir, &record(NOW - 5.0, "dotnet test", 900.0, 100.0)).unwrap();
+        assert!(!dir.join("runs.log").exists());
+        assert_eq!(std::fs::read_dir(spool_dir(&dir)).unwrap().count(), 1);
+        // The next fold, with the directory writable, takes it in.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let ledger = fold(&dir, NOW).unwrap();
+        assert_eq!(ledger.find(Some("/repo"), "dotnet test").unwrap().runs.len(), 1);
+        assert_eq!(std::fs::read_dir(spool_dir(&dir)).unwrap().count(), 0);
+        // Junk in the spool is dropped, not folded.
+        std::fs::write(spool_dir(&dir).join("1-1.json"), "not a record").unwrap();
+        let ledger = fold(&dir, NOW).unwrap();
+        assert_eq!(ledger.entries.len(), 1);
+        let _ = std::fs::remove_dir_all(spool_dir(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn ledger_class_follows_the_spec_thresholds() {

@@ -449,11 +449,30 @@ Known limits and open points:
 - A command the harness runs in the background is measured until the
   wrapper exits, like any other.
 
-Status: OpenCode verified in real sessions with the local model (metered
-run recorded under the OpenCode session id; seeded `cargo test` denied at
-load 36 with the reason shown to the model). Codex, Gemini CLI and
-Antigravity are built and unit-tested against the documented formats but
-not yet run in a live session.
+A harness sandbox may forbid writing to the state directory (Codex
+`workspace-write` does). The meter then leaves the record in a spool
+directory under the temporary directory (`loadgate-spool-<uid>-<hash of
+the state directory>`, mode 0700), and the next fold, which runs from the
+after-hook outside the sandbox, moves it into `runs.log`.
+
+Status (2026-11-13), each checked with one real session running a metered
+command and a seeded `cargo test` under load:
+
+- OpenCode 2.2.7 (local model): metered under the OpenCode session id;
+  denied, and the model quoted the reason.
+- Codex 0.167.2 (`codex exec`, `workspace-write` sandbox): metered through
+  the spool; denied as `Command blocked by PreToolUse hook: <reason>.
+  Command: cargo test`. Codex runs the rewritten command with `zsh -lc`.
+- Antigravity CLI 1.5.8 (`agy -p`): metered; the agent is told "A pre-tool
+  hook changed the arguments of this tool call"; denied as `tool call
+  denied by pre-tool hook: <reason>`.
+- Gemini CLI 0.64.0: not tested. The CLI refuses to start on this account
+  ("no longer supported ... migrate to the Antigravity suite"), so the
+  adapter is unit-tested against the documented format only.
+
+Not yet checked for Codex and Antigravity: whether the "allow" that
+carries the rewrite also skips the harness's own approval prompt. The
+live tests ran with approvals off.
 
 ## Verified by experiment
 
