@@ -752,6 +752,26 @@ fn unparsed(command: &str, options: &Options) -> Analysis {
 /// The top level of the MAIN worktree of the repository containing `dir`,
 /// so every linked worktree of a repository shares one ledger entry. Read
 /// from the filesystem; git is not run.
+/// `core.worktree` from a git directory's config, made absolute.
+fn core_worktree(git_dir: &Path) -> Option<PathBuf> {
+    let config = std::fs::read_to_string(git_dir.join("config")).ok()?;
+    let mut in_core = false;
+    for line in config.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_core = line.eq_ignore_ascii_case("[core]");
+        } else if in_core {
+            if let Some((key, value)) = line.split_once('=') {
+                if key.trim().eq_ignore_ascii_case("worktree") {
+                    let value = value.trim().trim_matches('"');
+                    return Some(clean(&absolute(git_dir, value)));
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn repository_root(dir: &Path) -> Option<PathBuf> {
     for ancestor in dir.ancestors() {
         let dot_git = ancestor.join(".git");
@@ -774,7 +794,10 @@ pub fn repository_root(dir: &Path) -> Option<PathBuf> {
         return if common.file_name().is_some_and(|name| name == ".git") {
             common.parent().map(Path::to_path_buf)
         } else {
-            Some(common) // worktree of a bare repository
+            // A worktree of a submodule: the shared directory is inside the
+            // superproject's `.git/modules` and names the submodule's
+            // working tree. Otherwise a worktree of a bare repository.
+            Some(core_worktree(&common).unwrap_or(common))
         };
     }
     None
@@ -928,6 +951,26 @@ mod tests {
         assert_eq!(repository_root(&linked.join("src").join("deep")), Some(main.clone()));
         assert_eq!(repository_root(&linked), Some(main.clone()));
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn signature_worktree_of_a_submodule_resolves_to_the_submodule_checkout() {
+        let base = std::env::temp_dir().join(format!("loadgate-submodule-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let module = base.join("super/.git/modules/sub");
+        let linked = module.join("worktrees/review");
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::create_dir_all(base.join("super/sub/src")).unwrap();
+        std::fs::create_dir_all(base.join("super/.worktrees/review/src")).unwrap();
+        std::fs::write(module.join("config"), "[core]\n\tbare = false\n\tworktree = ../../../sub\n[remote \"origin\"]\n\tworktree = /wrong\n").unwrap();
+        std::fs::write(linked.join("commondir"), "../..\n").unwrap();
+        std::fs::write(base.join("super/sub/.git"), "gitdir: ../.git/modules/sub\n").unwrap();
+        std::fs::write(base.join("super/.worktrees/review/.git"), format!("gitdir: {}\n", linked.display())).unwrap();
+        let from_worktree = repository_root(&base.join("super/.worktrees/review/src"));
+        let from_checkout = repository_root(&base.join("super/sub/src"));
+        std::fs::remove_dir_all(&base).unwrap();
+        assert_eq!(from_worktree, Some(base.join("super/sub")));
+        assert_eq!(from_checkout, Some(base.join("super/sub")), "the checkout and its worktrees share one key");
     }
 
     #[test]
