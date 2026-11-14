@@ -4,7 +4,7 @@
 //! Both fail open and stay silent: whatever goes wrong, they print nothing
 //! and exit 0, so a broken hook can never block work.
 
-use crate::gate;
+use crate::gate::{self, Harness};
 use crate::ledger;
 use std::io::Read;
 
@@ -15,16 +15,34 @@ fn read_stdin() -> Vec<u8> {
     input
 }
 
-/// PreToolUse: the gate. Prints a deny or an advisory as JSON, or nothing.
-pub fn pre() {
+/// `--harness NAME`, `--meter` and `--record-only` after `hook pre` or `hook post`. Unknown
+/// words are ignored: a hook must not fail because of its arguments.
+pub fn options(args: &[String]) -> (Harness, bool, bool) {
+    let mut harness = Harness::Claude;
+    let mut meter = false;
+    let mut record_only = false;
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--harness" => harness = rest.next().and_then(|name| Harness::parse(name)).unwrap_or(harness),
+            "--meter" => meter = true,
+            "--record-only" => record_only = true,
+            _ => {}
+        }
+    }
+    (harness, meter, record_only)
+}
+
+/// Before a shell command: the gate. Prints a deny, an advisory or a
+/// metered rewrite in the harness's format, or nothing.
+pub fn pre(harness: Harness, meter: bool, record_only: bool) {
     let input = read_stdin();
-    if let Ok(Some(output)) = std::panic::catch_unwind(|| gate::run(&input)) {
+    if let Ok(Some(output)) = std::panic::catch_unwind(|| gate::run(&input, harness, meter, record_only)) {
         println!("{output}");
     }
 }
 
-/// PostToolUse and PostToolUseFailure: merge new measurements into the
-/// ledger.
+/// After a shell command: merge new measurements into the ledger.
 pub fn post() {
     let _ = read_stdin();
     let _ = std::panic::catch_unwind(|| {

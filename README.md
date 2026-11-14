@@ -43,7 +43,8 @@ cargo test && cargo build --release && ./target/release/loadgate --help
 
 | Command | What it does |
 |---|---|
-| `loadgate hook pre` | `PreToolUse` hook for the Bash tool |
+| `loadgate hook pre [--harness NAME] [--meter] [--record-only]` | Before-command hook; NAME is claude (default), codex, gemini, antigravity or opencode |
+| `loadgate metered [--session ID] COMMAND` | Run COMMAND and record its CPU use (what the other harnesses' hooks rewrite commands into) |
 | `loadgate hook post` | `PostToolUse` hook for the Bash tool |
 | `loadgate ledger` | Print measured command costs and their classes |
 | `loadgate ledger forget SIGNATURE` | Remove a signature from the ledger |
@@ -70,6 +71,28 @@ Sessions that are already running pick the change up too.
 `loadgate install` with no option changes nothing and prints the same
 steps to do by hand, with a sample `config.toml`. The sections below
 explain each part.
+
+### Other harnesses
+
+```bash
+loadgate install --apply --record-only --harness opencode
+loadgate install --apply --record-only --harness codex
+loadgate install --apply --record-only --harness antigravity
+loadgate install --apply --record-only --harness gemini
+```
+
+| Harness | File changed | State |
+|---|---|---|
+| OpenCode | `~/.config/opencode/plugin/loadgate.ts` (a plugin) | verified in real sessions |
+| Codex | `~/.codex/hooks.json` | built, not yet run live; new hooks must be trusted in Codex with `/hooks` |
+| Antigravity | `~/.gemini/config/hooks.json` | built, not yet run live |
+| Gemini CLI | `~/.gemini/settings.json` | built, not yet run live |
+
+These harnesses have no shell-prefix setting, so their before-command hook
+rewrites each command to `loadgate metered '<command>'`, which measures
+it. The agent sees that rewritten command. Drop `--record-only` to also
+deny heavy commands under load. `docs/design.md`, "Other harnesses", has
+the formats and the open points.
 
 ## Recording
 

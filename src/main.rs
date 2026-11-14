@@ -20,8 +20,15 @@ loadgate: keep heavy agent commands off a busy workstation
 Usage: loadgate <command>
 
 Commands:
-  hook pre              PreToolUse hook for the Bash tool (reads JSON on stdin)
-  hook post             PostToolUse hook for the Bash tool (reads JSON on stdin)
+  hook pre [--harness NAME] [--meter] [--record-only]
+                        Before-command hook (reads JSON on stdin). NAME is
+                        claude (default), codex, gemini, antigravity or
+                        opencode; --meter rewrites the command to run
+                        under `loadgate metered`; --record-only never
+                        denies
+  hook post             After-command hook (reads JSON on stdin)
+  metered [--session ID] COMMAND
+                        Run COMMAND and record its CPU use
   ledger                Print measured command costs and their classes
   ledger forget SIGNATURE
                         Remove a signature from the ledger
@@ -45,6 +52,7 @@ enum Command {
     Help,
     Version,
     Shell,
+    Metered,
     HookPre,
     HookPost,
     Ledger,
@@ -69,6 +77,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
         },
         "ledger" => Ok(Command::Ledger),
         "shell" => Ok(Command::Shell),
+        "metered" => Ok(Command::Metered),
         "capped" => Ok(Command::Capped),
         "install" => Ok(Command::Install),
         "install-backstop" => Ok(Command::InstallBackstop),
@@ -113,10 +122,12 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Command::Shell) => shell_wrapper(std::env::args_os().skip(2)),
+        Ok(Command::Metered) => ExitCode::from(meter::metered(&args[1..])),
         // The hooks fail open and stay silent: they print nothing and exit
         // 0 whatever happens, so a registered hook can never block work.
         Ok(Command::HookPre) => {
-            hook::pre();
+            let (harness, meter, record_only) = hook::options(&args[2..]);
+            hook::pre(harness, meter, record_only);
             ExitCode::SUCCESS
         }
         Ok(Command::HookPost) => {

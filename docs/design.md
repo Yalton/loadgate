@@ -404,9 +404,56 @@ its token, or know its hosts.
 
 ## Other harnesses
 
-Version 1 targets Claude Code. Codex, OpenCode and Antigravity sessions on
-this machine are not gated; the backstop still covers them if they are
-started in `agents.slice`. Adapters for them are later work.
+Researched 2026-11-13 on this machine: Codex CLI 0.167.2, OpenCode 2.2.7,
+Antigravity CLI 1.5.8 (`agy`), Gemini CLI 0.64.0. All four can run a
+program before each shell command, deny it with a reason the model reads,
+and replace the command text. None has a shell-prefix setting like Claude
+Code's, so the meter works differently: the before-hook rewrites the
+command to `loadgate metered [--session ID] '<command>'`, which runs it in
+a shell, measures it and appends to `runs.log` exactly as the Claude
+wrapper does. The gate decision, ledger, seeds and messages are shared.
+
+`loadgate hook pre --harness NAME --meter [--record-only]` reads the
+harness's event and prints its answer in that harness's format:
+
+| | Codex | Gemini CLI | Antigravity | OpenCode |
+|---|---|---|---|---|
+| Registered in | `~/.codex/hooks.json` | `~/.gemini/settings.json` | `~/.gemini/config/hooks.json` | `~/.config/opencode/plugin/loadgate.ts` |
+| Before / after | `PreToolUse` / `PostToolUse` | `BeforeTool` / `AfterTool` | `PreToolUse` / `PostToolUse` | `tool.hook("execute.before" / "execute.after")` |
+| Matcher | `Bash` | `run_shell_command` | `run_command` | tool `shell` (or `bash`) |
+| Command in input | `tool_input.command` | `tool_input.command` | `toolCall.args.CommandLine` | `event.input.command` |
+| Deny | Claude's `permissionDecision: deny` | `{"decision":"deny","reason"}` | `{"decision":"deny","reason"}` | plugin throws an `Error` |
+| Rewrite | `permissionDecision: allow` + `updatedInput.command` | `hookSpecificOutput.tool_input.command` | `{"decision":"allow","overwrite":{"CommandLine"}}` | plugin assigns `event.input.command` |
+| Advisory | `additionalContext` | not sent | not sent | not sent |
+
+The OpenCode plugin is a thin shim: it sends `loadgate hook pre --harness
+opencode` an event in Claude's shape and applies the reply.
+
+In record-only mode the before-hook stays registered, since it is what
+meters; it is passed `--record-only` and never denies. A command that
+already starts with `loadgate` is not wrapped again. `loadgate metered`
+runs the command with `$SHELL`; for Gemini CLI and Antigravity, which use
+bash, the rewrite adds `--shell /bin/bash`.
+
+Known limits and open points:
+
+- The agent sees the rewritten command (Antigravity tells it a hook
+  changed the arguments; Codex and OpenCode show it in the transcript).
+- Codex and Antigravity accept a rewrite only beside an explicit "allow".
+  Whether that also skips their own approval prompt for the command is not
+  yet tested. If it does, metering by rewrite must stay off for sessions
+  that rely on approval prompts.
+- Codex skips a new hook until the owner trusts it in `/hooks`.
+- The OpenCode plugin runs inside the `opencode serve` process, so it sees
+  that process's environment, not the client's.
+- A command the harness runs in the background is measured until the
+  wrapper exits, like any other.
+
+Status: OpenCode verified in real sessions with the local model (metered
+run recorded under the OpenCode session id; seeded `cargo test` denied at
+load 36 with the reason shown to the model). Codex, Gemini CLI and
+Antigravity are built and unit-tested against the documented formats but
+not yet run in a live session.
 
 ## Verified by experiment
 

@@ -123,6 +123,7 @@ fn pass_through(invocation: &str) -> u8 {
 struct Measured<'a> {
     command: &'a str,
     cwd: Option<std::path::PathBuf>,
+    session: Option<String>,
     start: f64,
     wall: f64,
     user: f64,
@@ -142,7 +143,7 @@ fn record(measured: &Measured) -> Option<()> {
     let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
     let record = Record {
         t: measured.start,
-        session: std::env::var("CLAUDE_CODE_SESSION_ID").ok(),
+        session: measured.session.clone(),
         cwd: measured.cwd.as_deref().map(text),
         root: root.as_deref().map(text),
         cmd: measured.command.chars().take(MAX_RECORDED_COMMAND).collect(),
@@ -164,14 +165,65 @@ pub fn shell(invocation: &str) -> u8 {
     let shell = std::env::var_os("SHELL")
         .filter(|shell| !shell.is_empty())
         .unwrap_or_else(|| "/bin/sh".into());
+    let session = std::env::var("CLAUDE_CODE_SESSION_ID").ok();
+    measure(&shell, invocation, &command, session)
+}
+
+const METERED_USAGE: &str = "\
+Usage: loadgate metered [--session ID] [--shell PATH] COMMAND
+
+Run COMMAND (one argument, shell text) and record its CPU use. The
+before-tool hooks of Codex, Gemini CLI, Antigravity and OpenCode rewrite
+commands into this form.
+
+  --session ID   Session to record the run under
+  --shell PATH   Shell that runs COMMAND with -c (default $SHELL, else /bin/sh)
+";
+
+/// `loadgate metered [--session ID] [--shell PATH] COMMAND`.
+pub fn metered(args: &[String]) -> u8 {
+    let mut session = None;
+    let mut shell: Option<std::ffi::OsString> = None;
+    let mut rest = args.iter();
+    let mut command = None;
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--session" if command.is_none() => session = rest.next().cloned(),
+            "--shell" if command.is_none() => shell = rest.next().map(Into::into),
+            "-h" | "--help" if command.is_none() => {
+                print!("{METERED_USAGE}");
+                return 0;
+            }
+            _ if command.is_none() => command = Some(arg.clone()),
+            _ => {
+                eprintln!("loadgate metered: expected one COMMAND argument\n\n{METERED_USAGE}");
+                return 2;
+            }
+        }
+    }
+    let command = match command {
+        Some(command) => command,
+        None => {
+            eprintln!("loadgate metered: no command given\n\n{METERED_USAGE}");
+            return 2;
+        }
+    };
+    let shell = shell
+        .or_else(|| std::env::var_os("SHELL").filter(|shell| !shell.is_empty()))
+        .unwrap_or_else(|| "/bin/sh".into());
+    measure(&shell, &command, &command, session)
+}
+
+/// Run `SHELL -c script`, record it as `command`, return the exit code.
+fn measure(shell: &std::ffi::OsStr, script: &str, command: &str, session: Option<String>) -> u8 {
     let cwd = std::env::current_dir().ok();
     let start = ledger::now();
     let clock = std::time::Instant::now();
     let (user_before, sys_before) = children_cpu();
 
-    let mut child = match Command::new(&shell).arg("-c").arg(invocation).spawn() {
+    let mut child = match Command::new(shell).arg("-c").arg(script).spawn() {
         Ok(child) => child,
-        Err(_) => return pass_through(invocation),
+        Err(_) => return pass_through(script),
     };
     CHILD.store(child.id() as i32, Ordering::Relaxed);
     forward_signals();
@@ -188,8 +240,9 @@ pub fn shell(invocation: &str) -> u8 {
         Err(_) => 1,
     };
     let measured = Measured {
-        command: &command,
+        command,
         cwd,
+        session,
         start,
         wall,
         user: user_after - user_before,
