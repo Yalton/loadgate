@@ -1,0 +1,181 @@
+# arc architecture registry (SPEC.md, "Registry schema").
+# Source of truth for concepts, boundaries, flags and removals. After editing,
+# run 'arc validate' and 'arc render'.
+version: 1
+
+system:
+  name: "loadgate"
+  summary: |
+    loadgate is a Rust CLI that sits in front of an agent harness's Bash tool.
+    When a command is known to be heavy and the workstation is already loaded,
+    it refuses the command and tells the agent how to rerun it elsewhere.
+    It learns which commands are heavy by metering their CPU use, and also
+    offers a capped local runner and a systemd CPU backstop for agent sessions.
+
+# Things this system deliberately does not do; triage matches keywords.
+#   - id: no-web-ui
+#     text: No browser UI; operators use the CLI.
+#     keywords: [web ui, dashboard, frontend]
+non_goals: []
+
+# Files never subject to placement checks.
+ignore:
+  - "**/*_test.go"
+  - "**/testdata/**"
+  - "**/test_*.py"
+  - "**/*_test.py"
+  - "**/conftest.py"
+  - "**/*.test.ts"
+  - "**/*.spec.ts"
+  - "**/*.test.tsx"
+  - "**/*.spec.tsx"
+  - "**/*.test.js"
+  - "**/*.spec.js"
+  - "**/__tests__/**"
+  - "**/*Tests.cs"
+  - "**/*Test.cs"
+  - "**/Tests/**"
+  - "**/test_*.gd"
+  - "**/*_test.gd"
+  - "vendor/**"
+  - "node_modules/**"
+  - "**/node_modules/**"
+  - "**/__pycache__/**"
+  - "architecture/**"
+  - "likec4.config.json"
+  - "docs/**"
+  - "*.md"
+  - "README*"
+  - "LICENSE*"
+  - ".arch/**"
+  - ".beads/**"
+  - ".beads.*/**"
+  - ".worktrees/**"
+  - ".claude/**"
+  - ".codex/**"
+  - ".opencode/**"
+  - ".agents/**"
+  - ".cursor/**"
+  - ".gemini/**"
+  - ".serena/**"
+  - ".github/**"
+  - ".gitea/**"
+  - ".forgejo/**"
+  - ".gitignore"
+  - ".gitattributes"
+  - ".fleet.json"
+  - ".deploy.json"
+  - ".vapula/**"
+  - ".env.example"
+  - "*.example.yaml"
+  - "Dockerfile*"
+  - "compose*.yaml"
+  - "compose*.yml"
+  - "docker-compose*.yml"
+  - "Makefile"
+  - "Justfile"
+  - "go.mod"
+  - "go.sum"
+  - "pyproject.toml"
+  - "uv.lock"
+  - "Cargo.toml"
+  - "Cargo.lock"
+  - "package.json"
+  - "package-lock.json"
+  - "pnpm-lock.yaml"
+  - "tsconfig*.json"
+  - "*.csproj"
+  - "*.sln"
+  - "project.godot"
+  - "**/*.uid"
+  - "**/*.import"
+
+# One entry per domain concept. Each file may be owned by at most one concept,
+# and every glob in paths must match at least one file.
+#   - id: goal
+#     name: Goal
+#     summary: The only representation of an operator goal.
+#     paths: ["internal/goal/**"]
+#     storage: [goals]          # tables / collections / buckets
+#     env: [GOAL_DB_URL]        # env var names owned
+#     aliases: [objective]
+#     reason: Why it exists and why no existing concept could own it.
+#     rules:
+#       - Short, agent-facing rule.
+concepts:
+  - id: "gate"
+    name: "Gate"
+    summary: Decides allow, advise or deny for one Bash tool call from its signature, the ledger class, the load and the configuration; hook entry points wrap it and fail open.
+    reason: The decision is a pure function kept apart from the I/O around it so it can be tested and so a broken hook never blocks work.
+    paths: ["src/gate.rs", "src/hook.rs"]
+  - id: "signature"
+    name: "Command signature"
+    summary: Turns command text into stable signatures meaning the same kind of command across runs.
+    reason: Both the gate and the ledger key on signatures; parsing them is a pure, separate problem from deciding or storing.
+    paths: ["src/signature.rs"]
+  - id: "ledger"
+    name: "Ledger and meter"
+    summary: Records CPU cost per run (meter), folds the measurements into a per-signature ledger, and supplies seed and repository classes for commands not yet measured.
+    reason: Measurement, storage and seed classes together form the single source of what a command costs; the gate only reads it.
+    paths: ["src/ledger.rs", "src/meter.rs", "src/seed.rs", "src/seeds.toml"]
+  - id: "local-limits"
+    name: "Local limits"
+    summary: The capped runner and the systemd agents.slice backstop that limit CPU taken by agent commands regardless of the gate.
+    reason: These act on the machine through systemd and do not depend on the ledger or gate decisions.
+    paths: ["src/capped.rs", "src/backstop.rs"]
+  - id: "config"
+    name: "Configuration"
+    summary: Loads the user configuration file (thresholds, offload command, ledger paths); a missing file means defaults.
+    reason: Shared leaf read by the gate, ledger, meter and installer; its own concept so none of them depends on the CLI layer.
+    paths: ["src/config.rs"]
+  - id: "cli"
+    name: "CLI and install"
+    summary: Command-line entry point and the install command that prints or applies harness settings.
+    reason: Wiring and user-facing setup that depends on the other concepts but owns no decision logic.
+    paths: ["src/main.rs", "src/install.rs"]
+  - id: "adapters"
+    name: "Harness adapters"
+    summary: Plugin code for harnesses without a native hook; the OpenCode plugin asks loadgate hook pre before each shell command.
+    reason: Written in TypeScript and installed into the harness, so it ships separately from the Rust binary.
+    paths: ["adapters/**"]
+  - id: "tests"
+    name: "Integration tests"
+    summary: Integration tests that run the built binary.
+    reason: Kept separate from source so placement checks do not apply to test code.
+    paths: ["tests/**"]
+
+# Import restrictions: files matching from may not depend on files matching deny.
+#   - id: writes-through-actions
+#     from: ["internal/api/**"]
+#     deny: ["internal/store/**"]
+#     reason: All writes go through internal/actions.
+boundaries: []
+
+# Feature flags; each names its owning concept and an expiry date.
+#   - name: USE_NEW_SCHEDULER
+#     concept: scheduler
+#     purpose: Gate the v2 scheduler during rollout.
+#     expires: 2026-12-01
+flags: []
+
+# Code scheduled for deletion.
+#   - id: old-queue
+#     what: internal/queue (v1 job queue)
+#     paths: ["internal/queue/**"]
+#     replaced_by: scheduler
+#     remove_by: 2026-11-15
+removals: []
+
+limits:
+  file_lines: 1000
+  function_lines: 150
+
+# External tools run by 'arc gate'.
+#   - id: staticcheck
+#     command: ["staticcheck", "./..."]
+#     baseline: true
+checks: []
+
+# true when the repository tracks work in beads: the agent snippet then asks
+# for the bead fields 'arc triage' checks.
+beads: true
