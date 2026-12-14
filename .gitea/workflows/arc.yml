@@ -22,10 +22,16 @@ jobs:
           go-version: stable
           cache: false
       - name: Install arc
-        run: go install github.com/Yalton/arc/cmd/arc@v0.3.13
+        run: go install github.com/Yalton/arc/cmd/arc@v0.3.15
       - name: arc gate (pull request)
         env:
-          NO_LEAKS_NAMES: ${{ secrets.NO_LEAKS_NAMES }} # the owner's names for arc's leaks check; never committed
+          NO_LEAKS_NAMES: ${{ secrets.NO_LEAKS_NAMES || vars.NO_LEAKS_NAMES }} # the owner's names for arc's leaks check; never committed
           BASE_REF: ${{ github.base_ref }}
           ARC_APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'arch-approved') && '1' || '0' }}
-        run: arc gate --base "origin/$BASE_REF"
+        run: |
+          # Variables are not masked in job logs; mask each name first.
+          printf '%s\n' "$NO_LEAKS_NAMES" | tr -d '\r' | while read -r name; do
+            case "$name" in ''|'#'*) continue ;; esac
+            echo "::add-mask::$name"
+          done
+          arc gate --base "origin/$BASE_REF"
