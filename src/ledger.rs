@@ -644,6 +644,11 @@ mod tests {
 
     #[test]
     fn ledger_record_is_spooled_when_the_state_directory_is_not_writable() {
+        // CI runners execute as root, and root ignores the 0o500 permission
+        // bit this test relies on, so the spool path cannot be exercised there.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
         let dir = scratch("spool");
         let _ = std::fs::remove_dir_all(spool_dir(&dir));
