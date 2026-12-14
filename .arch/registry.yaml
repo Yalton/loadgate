@@ -179,3 +179,7 @@ checks: []
 # true when the repository tracks work in beads: the agent snippet then asks
 # for the bead fields 'arc triage' checks.
 beads: true
+
+# The gate's leaks check: this repository is public (yalt/rulebook fleet/visibility.json).
+leaks:
+  visibility: public
