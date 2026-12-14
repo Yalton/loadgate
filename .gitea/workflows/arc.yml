@@ -22,9 +22,10 @@ jobs:
           go-version: stable
           cache: false
       - name: Install arc
-        run: go install github.com/Yalton/arc/cmd/arc@v0.3.5
+        run: go install github.com/Yalton/arc/cmd/arc@v0.3.13
       - name: arc gate (pull request)
         env:
+          NO_LEAKS_NAMES: ${{ secrets.NO_LEAKS_NAMES }} # the owner's names for arc's leaks check; never committed
           BASE_REF: ${{ github.base_ref }}
           ARC_APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'arch-approved') && '1' || '0' }}
         run: arc gate --base "origin/$BASE_REF"
