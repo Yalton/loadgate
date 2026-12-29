@@ -329,9 +329,11 @@ Steam. See `docs/design.md`, "Away from the desktop".
 
 `[offload]` (off by default) finds the heavy test, lint and format-check
 commands that another machine could run from a copy of the working tree. It
-only records them so far: every command still runs here, and `loadgate
-offload` lists what would have been sent, to which host, and which picks
-were wrong. `loadgate offload replay` works the list out from past runs. A
+can only record them (`mode = "record"`): every command still runs here, and
+`loadgate offload` lists what would have been sent, to which host, and which
+picks were wrong. With `mode = "send"` it runs them there for the
+repositories you list, says so in one line, and falls back to this machine
+when the pool fails. `loadgate offload replay` works the list out from past runs. A
 file you name marks the repositories that are set up, and two commands you
 configure say whether a host is free. See `docs/design.md`, "Offload".
 

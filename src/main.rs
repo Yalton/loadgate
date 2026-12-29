@@ -171,7 +171,7 @@ fn main() -> ExitCode {
             }
         },
         Ok(Command::Reserve) => ExitCode::from(slices::reserve::command(&args[1..])),
-        Ok(Command::Offload) => ExitCode::from(offload::log::command(&args[1..])),
+        Ok(Command::Offload) => ExitCode::from(offload::command(&args[1..])),
         Ok(Command::Install) => ExitCode::from(install::command(&args[1..])),
         Ok(Command::Slices) => ExitCode::from(slices::command(&args[1..])),
         Ok(Command::ScopeStarted) => ExitCode::from(slices::builds::scope_started(&args[1..])),

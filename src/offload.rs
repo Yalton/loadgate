@@ -1,7 +1,7 @@
 //! Which check commands (tests, lints, format checks) could run on a free
-//! host instead of this machine. Record-only: the answer is written to
-//! `offload.log` and every command runs here as before. See docs/design.md
-//! section "Offload".
+//! host instead of this machine. The answer is written to `offload.log`; in
+//! send mode the picked commands of the listed repositories are also run
+//! there (`send`). See docs/design.md section "Offload".
 //!
 //! Which files mark a repository as set up, which commands count and how a
 //! free host is found all come from the `[offload]` table; nothing about a
@@ -9,17 +9,26 @@
 
 use crate::config::{Config, Offload};
 use crate::ledger::{self, Ledger};
-use crate::meter::Cost;
+use crate::meter::{Cost, Observation};
 use crate::probe;
 use crate::seed::{Rules, Source};
 use crate::signature::{self, Exempt, Segment};
-use crate::slices::{builds::listed_as, matches};
+use crate::slices::{builds::listed_as, matches, reserve::quote};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub mod log;
+mod send;
+
+/// `loadgate offload ...`
+pub fn command(args: &[String]) -> u8 {
+    match args.first().map(String::as_str) {
+        Some("send") => send::command(&args[1..]),
+        _ => log::command(args),
+    }
+}
 
 /// One check command in a repository that is set up for offloading.
 #[derive(Debug, Clone, PartialEq)]
@@ -30,6 +39,8 @@ pub struct Judged {
     /// It is the only costly part of its command, so the command's cost is
     /// its own.
     pub alone: bool,
+    /// Where in the command text a prefix takes just this part.
+    pub place: Option<signature::Place>,
     /// Why it could be sent, or why it runs here.
     pub verdict: Result<String, String>,
 }
@@ -75,7 +86,7 @@ pub fn judge(command: &str, context: &Context) -> Vec<Judged> {
             }
             let verdict = verdict(segment, &dir, top, context);
             let alone = analysis.segments.len() == 1;
-            Some(Judged { signature: segment.signature.clone(), dir, alone, verdict })
+            Some(Judged { signature: segment.signature.clone(), dir, alone, place: segment.place.clone().ok(), verdict })
         })
         .collect()
 }
@@ -107,7 +118,7 @@ fn verdict(segment: &Segment, dir: &Path, top: &Path, context: &Context) -> Resu
     if let Some(name) = place.exports.iter().find(|name| !settings.local_variables.contains(name)) {
         return Err(format!("the command changes the shell's environment first: {name}"));
     }
-    let argv = portable(&place.argv, settings);
+    let argv = remote_words(&place.argv, settings);
     if let Some(word) = argv.iter().find(|word| settings.never_words.iter().any(|never| is_never(word, never))) {
         return Err(format!("a word on the never list: {word}"));
     }
@@ -129,7 +140,7 @@ fn verdict(segment: &Segment, dir: &Path, top: &Path, context: &Context) -> Resu
 /// The words as another machine can run them: without the variables that
 /// only concern this one, and with a program from `program_directories` by its
 /// name.
-fn portable(argv: &[String], settings: &Offload) -> Vec<String> {
+fn remote_words(argv: &[String], settings: &Offload) -> Vec<String> {
     let mut in_front = true;
     let mut words = Vec::new();
     for word in argv {
@@ -180,8 +191,9 @@ fn leaves_tree(word: &str, dir: &Path, top: &Path) -> bool {
 }
 
 /// Why the command is expected to cost at least `min_cpu_seconds`, or why
-/// not. A list (seeds, the repository's file) decides until there are
-/// enough measurements, then the median of the kept runs does. The gate's
+/// not. The repository's own list decides until there are enough
+/// measurements, then the median of the kept runs does. The compiled-in list
+/// is not enough: a small filtered test would be sent on its word. The gate's
 /// class is not used for that: it asks for several cores at once, which a
 /// command held back by the shared limit does not reach.
 fn expected_heavy(signature: &str, top: &Path, context: &Context) -> Result<String, String> {
@@ -191,7 +203,8 @@ fn expected_heavy(signature: &str, top: &Path, context: &Context) -> Result<Stri
     let rules = Rules::load(Some(top));
     match rules.classify(signature, entry, context.config) {
         None => Err("never measured and on no list".to_string()),
-        Some((class, Source::Repository | Source::Seed)) => {
+        Some((_, Source::Seed)) => Err("not measured often enough yet".to_string()),
+        Some((class, Source::Repository)) => {
             if class == ledger::Class::Light {
                 Err("listed as light".to_string())
             } else {
@@ -284,35 +297,84 @@ fn extra_passes(command: &str, keep_seconds: f64, dir: &Path, limit: Duration) -
 
 type Findings = Vec<(Judged, Option<Result<String, String>>)>;
 
-/// The meter's observer: in record mode, look at the command while it runs
-/// and log the decision with the cost.
-pub fn observe(command: &str, cwd: Option<PathBuf>) -> Box<dyn FnOnce(Cost)> {
-    let watch = Watch::start(command, cwd);
-    Box::new(move |cost| watch.finish(cost))
+/// The meter's observer. In record mode the command is looked at while it
+/// runs; in send mode, for the repositories listed, before it starts.
+pub fn observe(command: &str, cwd: Option<PathBuf>) -> Observation {
+    let cwd = cwd.unwrap_or_default();
+    let config = Config::load().ok().filter(|config| config.offload.record);
+    let Some(config) = config.filter(|config| mentions_check(command, &config.offload)) else {
+        return Observation { instead: None, ended: Box::new(|_| true) };
+    };
+    let mut watch = Watch { command: command.to_string(), cwd, findings: Arc::default(), thread: None, notes: Vec::new() };
+    let instead = if config.offload.send { watch.send(&config) } else { None };
+    if instead.is_none() {
+        watch.look(config);
+    }
+    Observation { instead, ended: Box::new(move |cost| watch.finish(cost)) }
 }
 
-/// Works out, beside a running command, whether it would have been sent.
-/// The command neither waits for it nor learns of it.
+/// A quick look that spares most commands the real one.
+fn mentions_check(command: &str, settings: &Offload) -> bool {
+    settings.commands.iter().filter_map(|listed| listed.split_whitespace().next()).any(|word| command.contains(word))
+}
+
+/// Whether commands run in `dir` are sent, not only recorded.
+fn sends_from(dir: &Path, settings: &Offload) -> bool {
+    let root = signature::repository_root(dir);
+    let name = root.as_deref().and_then(Path::file_name).map(|name| name.to_string_lossy());
+    name.is_some_and(|name| settings.projects.iter().any(|pattern| matches(pattern, &name)))
+}
+
+/// One command that is being looked at, until it ends.
 struct Watch {
     command: String,
     cwd: PathBuf,
     findings: Arc<Mutex<Findings>>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// The parts that `send` runs, by their place in `findings`, and the file
+    /// where it leaves what became of each.
+    notes: Vec<(usize, PathBuf)>,
 }
 
 impl Watch {
-    fn start(command: &str, cwd: Option<PathBuf>) -> Watch {
-        let findings = Arc::new(Mutex::new(Findings::new()));
-        let cwd = cwd.unwrap_or_default();
-        let thread = {
-            let (command, cwd, findings) = (command.to_string(), cwd.clone(), findings.clone());
-            std::thread::Builder::new().spawn(move || look(&command, &cwd, &findings)).ok()
-        };
-        Watch { command: command.to_string(), cwd, findings, thread }
+    /// Work out, beside the running command, whether it would have been
+    /// sent. The command neither waits for it nor learns of it.
+    fn look(&mut self, config: Config) {
+        let (command, cwd, findings) = (self.command.clone(), self.cwd.clone(), self.findings.clone());
+        self.thread = std::thread::Builder::new().spawn(move || look(&command, &cwd, &config, &findings)).ok();
+    }
+
+    /// The command text with `loadgate offload send` in front of every part
+    /// that is picked; None when there is none.
+    fn send(&mut self, config: &Config) -> Option<String> {
+        let judged = judge_now(&self.command, &self.cwd, config);
+        // After an update the running program's file can be gone.
+        let program = std::env::current_exe().ok().filter(|program| program.is_file())?;
+        let state = ledger::state_dir()?;
+        let mut text: Vec<char> = self.command.chars().collect();
+        // From the last to the first, so the earlier places stay right.
+        for (index, judged) in judged.iter().enumerate().rev() {
+            let goes = judged.verdict.is_ok() && sends_from(&judged.dir, &config.offload);
+            let Some(place) = judged.place.as_ref().filter(|_| goes) else { continue };
+            let note = state.join(format!("offload-{}-{index}.json", std::process::id()));
+            let mut words = [program.as_os_str(), "offload".as_ref(), "send".as_ref(), "--note".as_ref(), note.as_os_str()]
+                .map(|word| word.to_string_lossy().into_owned())
+                .to_vec();
+            words.push("--".to_string());
+            words.extend(place.assignments.then(|| "env".to_string()));
+            text.splice(place.at..place.at, format!("{} ", quote(&words)).chars());
+            self.notes.push((index, note));
+        }
+        if self.notes.is_empty() {
+            return None;
+        }
+        *self.findings.lock().ok()? = judged.into_iter().map(|judged| (judged, None)).collect();
+        Some(text.into_iter().collect())
     }
 
     /// The command has ended: write down what was found, with its cost.
-    fn finish(self, cost: Cost) {
+    /// False when part of it ran elsewhere.
+    fn finish(self, cost: Cost) -> bool {
         // A very short command can end before the look at it does.
         for _ in 0..20 {
             if self.thread.as_ref().is_none_or(|thread| thread.is_finished() || cost.wall > 1.0) {
@@ -320,24 +382,32 @@ impl Watch {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        let findings = match self.findings.lock() {
+        let mut findings = match self.findings.lock() {
             Ok(mut findings) => std::mem::take(&mut *findings),
-            Err(_) => return,
+            Err(_) => return true,
         };
-        for (judged, host) in findings {
-            let line = log::Line::new(&self.command, &self.cwd, judged, host, cost);
-            log::append(&line);
+        let mut here = true;
+        for (index, note) in &self.notes {
+            let outcome = send::read_note(note).unwrap_or(Err("this part never ran".to_string()));
+            here &= outcome.is_err();
+            if let Some((_, host)) = findings.get_mut(*index) {
+                *host = Some(outcome);
+            }
         }
+        for (judged, host) in findings {
+            log::append(&log::Line::new(&self.command, &self.cwd, judged, host, cost));
+        }
+        here
     }
 }
 
-fn look(command: &str, cwd: &Path, findings: &Mutex<Findings>) {
-    let Ok(config) = Config::load() else { return };
-    if !config.offload.record {
-        return;
-    }
+fn judge_now(command: &str, cwd: &Path, config: &Config) -> Vec<Judged> {
     let ledger = ledger::state_dir().and_then(|dir| ledger::load(&dir)).unwrap_or_default();
-    let judged = judge(command, &Context { config: &config, ledger: &ledger, cwd });
+    judge(command, &Context { config, ledger: &ledger, cwd })
+}
+
+fn look(command: &str, cwd: &Path, config: &Config, findings: &Mutex<Findings>) {
+    let judged = judge_now(command, cwd, config);
     let dir = judged.iter().find(|judged| judged.verdict.is_ok()).map(|judged| judged.dir.clone());
     if let Ok(mut findings) = findings.lock() {
         *findings = judged.into_iter().map(|judged| (judged, None)).collect();
@@ -446,12 +516,14 @@ mod tests {
     fn only_commands_expected_to_be_heavy_are_picked() {
         let repository = Repository::new("heavy");
         let picked = |command: &str, cpu: &[f64]| repository.judge(command, cpu)[0].verdict.is_ok();
-        assert!(picked("cargo test", &[]), "on the seed list");
+        assert!(!picked("cargo test", &[]), "on the seed list only");
         assert!(!picked("pytest", &[]), "nothing known");
         assert!(!picked("cargo test", &[5.0, 5.0, 900.0]), "one big run among small ones");
         assert!(picked("cargo test", &[5.0, 200.0, 900.0]));
         std::fs::write(repository.0.join(".loadgate.toml"), "light = [\"cargo test\"]\n").unwrap();
         assert!(!picked("cargo test", &[900.0; 8]));
+        std::fs::write(repository.0.join(".loadgate.toml"), "heavy = [\"cargo test\"]\n").unwrap();
+        assert!(picked("cargo test", &[]));
     }
 
     #[test]

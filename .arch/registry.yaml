@@ -105,9 +105,9 @@ ignore:
 concepts:
   - id: "gate"
     name: "Gate"
-    summary: Decides allow, advise or deny for one Bash tool call from its signature, the ledger class, the load and the configuration; hook entry points wrap it and fail open. Also decides which check commands (tests, lints, format checks) of a repository that is set up for it could run on a free host, and logs that beside their real cost.
+    summary: Decides allow, advise or deny for one Bash tool call from its signature, the ledger class, the load and the configuration; hook entry points wrap it and fail open. Also decides which check commands (tests, lints, format checks) of a repository that is set up for it could run on a free host, logs that beside their real cost, and runs them there when switched on.
     reason: The decision is a pure function kept apart from the I/O around it so it can be tested and so a broken hook never blocks work.
-    paths: ["src/gate.rs", "src/hook.rs", "src/offload.rs", "src/offload/log.rs"]
+    paths: ["src/gate.rs", "src/hook.rs", "src/offload.rs", "src/offload/log.rs", "src/offload/send.rs"]
   - id: "signature"
     name: "Command signature"
     summary: Turns command text into stable signatures meaning the same kind of command across runs.
@@ -127,7 +127,7 @@ concepts:
     name: "Configuration"
     summary: Loads the user configuration file (thresholds, offload command, ledger paths); a missing file means defaults. Also runs the check commands the file names, with a time limit.
     reason: Shared leaf read by the gate, ledger, meter and installer; its own concept so none of them depends on the CLI layer.
-    paths: ["src/config.rs", "src/probe.rs"]
+    paths: ["src/config.rs", "src/config/offload_table.rs", "src/probe.rs"]
   - id: "cli"
     name: "CLI and install"
     summary: Command-line entry point and the install command that prints or applies harness settings.

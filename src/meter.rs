@@ -28,6 +28,18 @@ const MAX_RECORDED_COMMAND: usize = 2000;
 /// The agent's command inside a Bash tool invocation; None when the text is
 /// something else (a hook command, an MCP server command line).
 pub fn tool_command(invocation: &str) -> Option<String> {
+    unquote(&invocation[quoted_command(invocation)?])
+}
+
+/// The invocation with another command in the same place.
+fn with_command(invocation: &str, command: &str) -> Option<String> {
+    let place = quoted_command(invocation)?;
+    let quoted = crate::slices::reserve::quote(&[command.to_string()]);
+    Some(format!("{}{quoted}{}", &invocation[..place.start], &invocation[place.end..]))
+}
+
+/// Where the quoted command is in a Bash tool invocation.
+fn quoted_command(invocation: &str) -> Option<std::ops::Range<usize>> {
     if !invocation.ends_with(TAIL_END) {
         return None;
     }
@@ -36,7 +48,7 @@ pub fn tool_command(invocation: &str) -> Option<String> {
     // The first `eval` and the last tail: the command itself may contain
     // either marker, the text before it does not.
     let eval = invocation[..tail].find(EVAL_MARKER)?;
-    unquote(&invocation[eval + EVAL_MARKER.len()..tail])
+    Some(eval + EVAL_MARKER.len()..tail)
 }
 
 /// Undo shell quoting of one word: `'it'"'"'s'` gives `it's`.
@@ -95,12 +107,14 @@ fn children_usage() -> (f64, f64, u64) {
 
 static CHILD: AtomicI32 = AtomicI32::new(0);
 static HUNG_UP: AtomicBool = AtomicBool::new(false);
+static SIGNALLED: AtomicBool = AtomicBool::new(false);
 
 /// Pass a signal sent to the wrapper on to the command. A signal from the
 /// terminal (Ctrl-C, or a hangup when the terminal goes away) already
 /// reaches the whole foreground group, so only signals sent by a process
 /// are forwarded.
 extern "C" fn forward(signal: libc::c_int, info: *mut libc::siginfo_t, _context: *mut libc::c_void) {
+    SIGNALLED.store(true, Ordering::Relaxed);
     if signal == libc::SIGHUP {
         HUNG_UP.store(true, Ordering::Relaxed);
     }
@@ -123,6 +137,11 @@ pub fn forward_signals_to(child: i32) {
 /// Whether this process has had a SIGHUP since it started forwarding.
 pub fn hung_up() -> bool {
     HUNG_UP.load(Ordering::Relaxed)
+}
+
+/// Whether this process has had any of the forwarded signals.
+pub fn signalled() -> bool {
+    SIGNALLED.load(Ordering::Relaxed)
 }
 
 fn forward_signals() {
@@ -157,9 +176,16 @@ pub struct Cost {
     pub status: i32,
 }
 
-/// Told of every measured command as it starts, with its directory; what it
-/// returns is called with the cost when the command has ended.
-pub type Observer = fn(&str, Option<std::path::PathBuf>) -> Box<dyn FnOnce(Cost)>;
+/// Told of every measured command before it starts, with its directory.
+pub type Observer = fn(&str, Option<std::path::PathBuf>) -> Observation;
+
+pub struct Observation {
+    /// Run this text instead of the command.
+    pub instead: Option<String>,
+    /// Called when the command has ended. False: the cost is not what the
+    /// command takes on this machine, so the ledger must not learn it.
+    pub ended: Box<dyn FnOnce(Cost) -> bool>,
+}
 
 struct Measured<'a> {
     command: &'a str,
@@ -172,6 +198,8 @@ struct Measured<'a> {
     status: i32,
     max_rss: Option<u64>,
     memory_peak: Option<u64>,
+    /// The cost is the command's own, for the ledger to learn.
+    credit: bool,
 }
 
 fn record(measured: &Measured) -> Option<()> {
@@ -190,7 +218,7 @@ fn record(measured: &Measured) -> Option<()> {
         cwd: measured.cwd.as_deref().map(text),
         root: root.as_deref().map(text),
         cmd: measured.command.chars().take(MAX_RECORDED_COMMAND).collect(),
-        target: analysis.credit_target().map(str::to_string),
+        target: analysis.credit_target().filter(|_| measured.credit).map(str::to_string),
         wall: measured.wall,
         user: measured.user,
         sys: measured.sys,
@@ -297,14 +325,21 @@ fn measure(
     session: Option<String>,
     observer: Observer,
 ) -> u8 {
-    let build = build_plan(command);
+    let cwd = std::env::current_dir().ok();
+    // Nothing in here may lose the command, not even a panic.
+    let observation = std::panic::catch_unwind(|| observer(command, cwd.clone()))
+        .unwrap_or_else(|_| Observation { instead: None, ended: Box::new(|_| true) });
+    let instead = observation.instead.as_deref().and_then(|text| {
+        let script = if script == command { Some(text.to_string()) } else { with_command(script, text) };
+        script.map(|script| (text, script))
+    });
+    let (running, script) = instead.as_ref().map_or((command, script), |(text, script)| (*text, script.as_str()));
+    let build = build_plan(running);
     if let Some(build) = &build {
         if let Err(code) = build.wait_for_memory(command) {
             return code;
         }
     }
-    let cwd = std::env::current_dir().ok();
-    let ended_observer = observer(command, cwd.clone());
     let start_time = ledger::now();
     let clock = std::time::Instant::now();
     let (user_before, sys_before, _) = children_usage();
@@ -332,7 +367,7 @@ fn measure(
         build.report_end(&ended, command);
     }
     let memory_peak = ended.peak;
-    let measured = Measured {
+    let mut measured = Measured {
         command,
         cwd,
         session,
@@ -343,11 +378,13 @@ fn measure(
         status: code,
         max_rss: Some(max_rss).filter(|&bytes| bytes > 0),
         memory_peak,
+        credit: true,
     };
     let cost = Cost { t: start_time, wall, cpu: measured.user + measured.sys, status: code };
+    let ended = std::panic::AssertUnwindSafe(|| (observation.ended)(cost));
+    measured.credit = std::panic::catch_unwind(ended).unwrap_or(true);
     // Bookkeeping must not change the command's result, even if it panics.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| record(&measured)));
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ended_observer(cost)));
     code as u8
 }
 
@@ -403,6 +440,14 @@ mod tests {
         let tricky = "echo a && eval b < /dev/null && pwd -P >| x-cwd";
         let quoted = format!("'{tricky}'");
         assert_eq!(tool_command(&invocation(&quoted)).as_deref(), Some(tricky));
+    }
+
+    #[test]
+    fn meter_puts_another_command_in_the_same_place() {
+        let changed = with_command(&invocation("'cargo test'"), "it's \"$X\"; done").unwrap();
+        assert_eq!(tool_command(&changed).as_deref(), Some("it's \"$X\"; done"));
+        assert!(changed.starts_with(PREAMBLE) && changed.ends_with("< /dev/null && pwd -P >| /data/fast/state/tmp/claude-87ad-cwd"));
+        assert_eq!(with_command("loadgate hook pre", "x"), None);
     }
 
     #[test]
