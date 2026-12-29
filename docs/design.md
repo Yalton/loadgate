@@ -376,6 +376,62 @@ shell wrapper so the owner types the same thing as today). An optional
 it changes nothing else. This part has no dependency on the gate or on
 Vapula and can ship first.
 
+## Agent slices
+
+Not every agent is started through the wrapper. An IDE or harness may put
+its agent processes in user slices of its own, directly under the user
+manager beside `app.slice`, and some of those slices carry a new name each
+time their daemon starts (for example `ide_ptys_daemon_<uuid>.slice`). Such
+slices have the default weight of 100, so `agents.slice` never reaches
+them and the desktop loses the backstop.
+
+A unit file or drop-in cannot fix this. A name that changes needs a
+pattern, and systemd drop-ins only match prefixes that end at a dash
+(`foo-.slice.d/`). These names have underscores, so they are not nested.
+Instead, `loadgate slices watch` runs as the small user unit
+`loadgate-slices.service`, which `loadgate slices install` writes and
+enables.
+
+- Every 3 seconds it lists the slices in the user manager's cgroup
+  directory. For each one matching a pattern in `[agent_slices]`, it runs
+  `systemctl --user set-property --runtime NAME CPUWeight=N` when the
+  weight differs.
+- A new slice gets the weight within one round.
+- The properties are runtime ones, so no drop-in is left behind for each
+  daemon id. The watcher starts at login and applies them again then.
+
+The shared limit is optional, and unset by default. It caps all matching
+slices together at `max_cores`. Sibling slices cannot share one
+`CPUQuota`: each slice's quota counts only for that slice. `AllowedCPUs`
+would be shared, but it needs the cpuset controller delegated to the user
+manager, which takes root. A common parent slice would need the program
+that creates the slices to name them under it.
+
+So the watcher is a small controller. Each round it does the following:
+
+1. It reads each matching slice's CPU use since the last round
+   (`cpu.stat`).
+2. It splits `max_cores` across the slices: each gets its recent use plus
+   half again and one core, and the rest is spread over the busy ones.
+3. It sets each share as a runtime `CPUQuota`.
+
+The controller keeps these guarantees:
+
+- The shares never add up to more than `max_cores`.
+- Every slice keeps `min_cores` (default 1), so no agent session stalls. If
+  the slices cannot all have that much, they split the limit evenly.
+- A slice that matches an entry in `slice_max_cores` never gets more than
+  that entry.
+- A slice seen for the first time gets a fair share at once.
+- Decreases are applied before increases.
+- When the watcher stops, the last quotas stay in force, and they still
+  add up to no more than the limit. A slice created while it is stopped
+  has no quota until it runs again (`Restart=always`).
+
+`loadgate slices` (or `slices status --json`) shows the matching slices
+with their weight and quota. `loadgate slices apply` sets the weights
+once.
+
 ## Configuration
 
 `~/.config/loadgate/config.toml`:
@@ -387,6 +443,15 @@ heavy_cores        = 3
 saturate_cores     = 12          # default: 0.75 × cores; advisory only, never a deny by itself
 offload_command    = "vapula run --"   # omit to suggest only `loadgate capped`
 capped_cores       = 4
+
+[agent_slices]                   # see "Agent slices"; no patterns: nothing is matched
+patterns   = ["agents.slice", "ide_agents.slice", "ide_ptys_daemon_*.slice"]
+cpu_weight = 20                  # default 20
+# max_cores = 12                 # one limit for all matching slices together; unset: none
+min_cores  = 1                   # each slice keeps at least this under the limit
+
+[agent_slices.slice_max_cores]   # optional ceilings inside the shared limit
+"agents.slice" = 8
 ```
 
 Hook registration in `~/.claude/settings.json` (user level, so it applies

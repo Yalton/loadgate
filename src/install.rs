@@ -59,6 +59,14 @@ heavy_cores = 3
 
 # Cores `loadgate capped` allows when --cores is not given.
 capped_cores = 4
+
+# Slices other programs start agents in; `loadgate slices install` keeps
+# the weight (and the shared limit, when set) on every slice that matches.
+# [agent_slices]
+# patterns = ["agents.slice", "ide_agents.slice", "ide_ptys_daemon_*.slice"]
+# cpu_weight = 20
+# max_cores = 12        # all matching slices together; unset: no limit
+# min_cores = 1
 "#;
 
 pub fn text(exe: &Path, link_exists: bool, config_path: Option<&Path>) -> String {

@@ -11,6 +11,7 @@ mod ledger;
 mod meter;
 mod seed;
 mod signature;
+mod slices;
 
 use std::process::ExitCode;
 
@@ -39,6 +40,9 @@ Commands:
   install               Print the hook settings to add to Claude Code
   install-backstop [--cpu-weight N] [--allowed-cpus LIST] [--force]
                         Write the agents.slice unit and print the session wrapper
+  slices [status|apply|watch|install]
+                        Keep the low CPU weight, and a shared core limit, on
+                        agent slices of any name ([agent_slices] patterns)
 
 Options:
   -h, --help            Show this help
@@ -59,6 +63,7 @@ enum Command {
     Capped,
     Install,
     InstallBackstop,
+    Slices,
 }
 
 fn parse(args: &[String]) -> Result<Command, String> {
@@ -81,6 +86,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
         "capped" => Ok(Command::Capped),
         "install" => Ok(Command::Install),
         "install-backstop" => Ok(Command::InstallBackstop),
+        "slices" => Ok(Command::Slices),
         other => Err(format!("unknown command '{other}'")),
     }
 }
@@ -147,6 +153,7 @@ fn main() -> ExitCode {
             }
         },
         Ok(Command::Install) => ExitCode::from(install::command(&args[1..])),
+        Ok(Command::Slices) => ExitCode::from(slices::command(&args[1..])),
         Ok(Command::InstallBackstop) => match backstop::run(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -181,6 +188,7 @@ mod tests {
         assert_eq!(parse(&args(&["capped", "--", "true"])), Ok(Command::Capped));
         assert_eq!(parse(&args(&["install"])), Ok(Command::Install));
         assert_eq!(parse(&args(&["install-backstop"])), Ok(Command::InstallBackstop));
+        assert_eq!(parse(&args(&["slices", "watch"])), Ok(Command::Slices));
     }
 
     #[test]
@@ -200,7 +208,7 @@ mod tests {
 
     #[test]
     fn help_lists_every_subcommand() {
-        for name in ["hook pre", "hook post", "ledger", "capped", "install", "install-backstop"] {
+        for name in ["hook pre", "hook post", "ledger", "capped", "install", "install-backstop", "slices"] {
             assert!(HELP.contains(name), "help is missing '{name}'");
         }
     }
