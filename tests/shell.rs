@@ -261,3 +261,40 @@ fn shell_does_not_check_memory_for_other_commands() {
     assert!(records[0]["max_rss"].as_u64().is_some_and(|bytes| bytes > 0), "{:?}", records[0]);
     std::fs::remove_dir_all(&state).unwrap();
 }
+
+/// Record mode writes down what would have been sent, and the command runs
+/// here all the same, with its own output and exit status.
+#[test]
+fn offload_record_mode_logs_the_decision_and_changes_nothing() {
+    let state = scratch("offload");
+    let repository = state.join("app");
+    std::fs::create_dir_all(state.join("no-config/loadgate")).unwrap();
+    std::fs::create_dir_all(state.join("bin")).unwrap();
+    std::fs::create_dir_all(&repository).unwrap();
+    std::fs::write(
+        state.join("no-config/loadgate/config.toml"),
+        "[offload]\nmode = \"record\"\nmarker = \"pool.toml\"\nfree_command = \"echo box-1\"\nextra_command = \"true\"\n",
+    )
+    .unwrap();
+    std::fs::write(repository.join("pool.toml"), "").unwrap();
+    assert!(Command::new("git").args(["init", "-q"]).current_dir(&repository).status().unwrap().success());
+    // A stand-in for cargo, long enough for the checks to answer.
+    let cargo = state.join("bin/cargo");
+    std::fs::write(&cargo, "#!/bin/sh\nsleep 1.5; echo \"ran $*\"; exit 7\n").unwrap();
+    Command::new("chmod").arg("+x").arg(&cargo).status().unwrap();
+
+    let command = format!("PATH={}:$PATH; cd app && cargo test --lib", state.join("bin").display());
+    let output = loadgate(&state, &["shell", &invocation(&state, &command)]);
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "ran test --lib\n");
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+
+    let log = std::fs::read_to_string(state.join("offload.log")).unwrap();
+    let line: serde_json::Value = serde_json::from_str(log.trim()).unwrap();
+    assert_eq!(line["send"], true, "{line}");
+    assert_eq!(line["host"], "box-1");
+    assert_eq!(line["status"], 7);
+    let report = loadgate(&state, &["offload"]);
+    assert!(String::from_utf8_lossy(&report.stdout).contains("1 would have been sent"));
+    std::fs::remove_dir_all(&state).unwrap();
+}

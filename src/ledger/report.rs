@@ -207,7 +207,7 @@ pub fn summarize(text: &str, since: f64, until: f64, by: By) -> Report {
 
 /// `runs.log.1` then `runs.log`, read under the shared lock so a rotation
 /// cannot happen between the two.
-fn read_logs(dir: &Path) -> std::io::Result<String> {
+pub fn read_logs(dir: &Path) -> std::io::Result<String> {
     let _lock = Lock::take(dir, false)?;
     let mut text = String::new();
     for name in ["runs.log.1", "runs.log"] {
