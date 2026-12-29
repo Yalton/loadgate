@@ -54,6 +54,12 @@ pub struct Heartbeat {
     /// reserved slice has exactly its cores.
     pub acknowledged: Option<String>,
     pub ended: Option<Ended>,
+    /// The shared limit this round kept, in cores, and why it is that one
+    /// when `[agent_slices.away]` is on.
+    #[serde(default)]
+    pub limit: Option<f64>,
+    #[serde(default)]
+    pub limit_reason: Option<String>,
 }
 
 impl Heartbeat {
@@ -243,6 +249,8 @@ mod tests {
             interval_seconds: 3,
             acknowledged: Some("1-2".into()),
             ended: None,
+            limit: Some(12.0),
+            limit_reason: None,
         };
         write_heartbeat(&dir, &beat).unwrap();
         assert_eq!(read_heartbeat(&dir), Some(beat.clone()));

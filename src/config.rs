@@ -263,6 +263,29 @@ pub struct AgentSlices {
     /// agent slice, so builds stay inside the weight and the shared limit.
     /// Set from the `[builds]` table, not a key of `[agent_slices]`.
     pub builds_slice: Option<String>,
+    /// A higher shared limit while nobody is at the desktop. None: off.
+    pub away: Option<Away>,
+}
+
+/// `[agent_slices.away]`: the shared limit while nobody is at the desktop,
+/// and the commands that tell. See docs/design.md section "Away from the
+/// desktop".
+#[derive(Debug, Clone, PartialEq)]
+pub struct Away {
+    /// The shared limit in cores while nobody is there.
+    pub max_cores: f64,
+    /// Minutes without keyboard or mouse before that.
+    pub idle_minutes: f64,
+    /// Prints the milliseconds since the last keyboard or mouse input as
+    /// the last word of its output.
+    pub idle_command: String,
+    /// Each exits 0 when something shows somebody is there all the same (a
+    /// film, a game, a call), 1 when not; anything else counts as 0.
+    pub in_use_commands: Vec<String>,
+    /// How often input is looked for while the higher limit is in force.
+    pub check_seconds: f64,
+    /// Longest one of the commands may take.
+    pub command_seconds: f64,
 }
 
 impl AgentSlices {
@@ -285,7 +308,52 @@ impl Default for AgentSlices {
             reserve_max_minutes: 15.0,
             reserve_slice_prefix: "loadgate_reserve".to_string(),
             builds_slice: None,
+            away: None,
         }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAway {
+    max_cores: f64,
+    idle_command: String,
+    idle_minutes: Option<f64>,
+    in_use_commands: Option<Vec<String>>,
+    check_seconds: Option<f64>,
+    command_seconds: Option<f64>,
+}
+
+impl RawAway {
+    fn resolve(self, normal: Option<f64>) -> Result<Away, String> {
+        let Some(normal) = normal else {
+            return Err("agent_slices.away needs agent_slices.max_cores, the limit it raises".to_string());
+        };
+        if !self.max_cores.is_finite() || self.max_cores < normal {
+            return Err(format!(
+                "agent_slices.away.max_cores must be at least agent_slices.max_cores ({normal}), not {}",
+                self.max_cores
+            ));
+        }
+        let within = |name: &str, value: f64, least: f64, most: f64| {
+            if (least..=most).contains(&value) {
+                Ok(value)
+            } else {
+                Err(format!("agent_slices.away.{name} must be {least} to {most}, not {value}"))
+            }
+        };
+        let in_use_commands = self.in_use_commands.unwrap_or_default();
+        if self.idle_command.trim().is_empty() || in_use_commands.iter().any(|command| command.trim().is_empty()) {
+            return Err("agent_slices.away has an empty command".to_string());
+        }
+        Ok(Away {
+            max_cores: self.max_cores,
+            idle_minutes: within("idle_minutes", self.idle_minutes.unwrap_or(10.0), 0.05, 1440.0)?,
+            idle_command: self.idle_command,
+            in_use_commands,
+            check_seconds: within("check_seconds", self.check_seconds.unwrap_or(1.0), 0.2, 60.0)?,
+            command_seconds: within("command_seconds", self.command_seconds.unwrap_or(2.0), 0.1, 30.0)?,
+        })
     }
 }
 
@@ -300,6 +368,7 @@ struct RawAgentSlices {
     reserve_max_cores: Option<f64>,
     reserve_max_minutes: Option<f64>,
     reserve_slice_prefix: Option<String>,
+    away: Option<RawAway>,
 }
 
 impl RawAgentSlices {
@@ -348,6 +417,7 @@ impl RawAgentSlices {
             reserve_max_minutes,
             reserve_slice_prefix,
             builds_slice: None,
+            away: self.away.map(|away| away.resolve(max_cores)).transpose()?,
         })
     }
 }
@@ -579,8 +649,24 @@ min_cores = 0.5
     }
 
     #[test]
+    fn away_is_off_by_default_and_parses() {
+        assert_eq!(Config::defaults(16).agent_slices.away, None);
+        let text = "[agent_slices]\nmax_cores = 12\n[agent_slices.away]\nmax_cores = 15\nidle_command = \"idle\"\n";
+        let slices = Config::from_toml(text, 16).unwrap().agent_slices;
+        assert_eq!(slices.reserve_ceiling(), Some(8.0), "reservations keep to the normal limit");
+        let away = slices.away.unwrap();
+        assert_eq!((away.max_cores, away.idle_minutes, away.check_seconds), (15.0, 10.0, 1.0));
+        assert!(away.in_use_commands.is_empty());
+    }
+
+    #[test]
     fn bad_agent_slices_values_are_rejected() {
         for bad in [
+            "[agent_slices.away]\nmax_cores = 15\nidle_command = \"idle\"\n",
+            "[agent_slices]\nmax_cores = 12\n[agent_slices.away]\nmax_cores = 10\nidle_command = \"idle\"\n",
+            "[agent_slices]\nmax_cores = 12\n[agent_slices.away]\nmax_cores = 15\n",
+            "[agent_slices]\nmax_cores = 12\n[agent_slices.away]\nmax_cores = 15\nidle_command = \" \"\n",
+            "[agent_slices]\nmax_cores = 12\n[agent_slices.away]\nmax_cores = 15\nidle_command = \"i\"\nidle_minutes = 0\n",
             "[agent_slices]\ncpu_weight = 0\n",
             "[agent_slices]\nmax_cores = 0\n",
             "[agent_slices]\nmin_cores = -1\n",

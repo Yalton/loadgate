@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 pub mod builds;
 mod limit;
+mod presence;
 pub mod reservation;
 pub mod reserve;
 use limit::{plan_limit, plan_reserved, reservation_in_force, Meter};
@@ -47,7 +48,8 @@ Usage: loadgate slices [status] [--json]
             their CPU weight and quota (the default)
   apply     Set the configured weight on every matching slice, once
   watch     Keep doing that every few seconds (default 3), and keep the
-            shared limit agent_slices.max_cores when it is set
+            shared limit agent_slices.max_cores when it is set (or
+            agent_slices.away.max_cores while nobody is at the desktop)
   install   Write, enable and start the user unit loadgate-slices.service,
             which runs `loadgate slices watch`
 
@@ -380,6 +382,11 @@ fn status(json: bool) -> Result<bool, Error> {
     let settings = load_settings()?;
     let slices = scan_watched(&locate()?, &settings)?;
     let reserved = reservation::dir().and_then(|dir| reservation::live(&dir, crate::ledger::now()));
+    let watching = reservation::dir()
+        .and_then(|dir| reservation::read_heartbeat(&dir))
+        .filter(|beat| beat.fresh(crate::ledger::now()));
+    let in_force = watching.as_ref().and_then(|beat| beat.limit);
+    let reason = watching.as_ref().and_then(|beat| beat.limit_reason.clone());
     let outside: Vec<builds::Move> = Config::load()
         .ok()
         .map(|config| builds::find_builds(&config.builds, &|cgroup| in_agent_slice(&settings, cgroup)))
@@ -403,6 +410,9 @@ fn status(json: bool) -> Result<bool, Error> {
             "patterns": settings.patterns,
             "cpu_weight": settings.cpu_weight,
             "max_cores": settings.max_cores,
+            "away_max_cores": settings.away.as_ref().map(|away| away.max_cores),
+            "limit_in_force": in_force,
+            "limit_reason": reason,
             "slices": list,
             "reservation": reserved,
             "builds_outside": moves,
@@ -425,6 +435,11 @@ fn status(json: bool) -> Result<bool, Error> {
     match settings.max_cores {
         Some(cores) => println!("Shared limit: {cores} cores, kept by `loadgate slices watch`."),
         None => println!("Shared limit: none (agent_slices.max_cores is unset)."),
+    }
+    if let Some(away) = &settings.away {
+        let now = in_force.map_or("unknown, no watcher is running".to_string(), |cores| format!("{cores} cores"));
+        let why = reason.map_or(String::new(), |reason| format!(" ({reason})"));
+        println!("While nobody is at the desktop: {} cores. In force now: {now}{why}.", away.max_cores);
     }
     if let Some(reserved) = reserved {
         println!(
@@ -476,9 +491,11 @@ fn watch(interval: Duration) -> Result<bool, Error> {
     let dir = locate()?;
     let mut settings = load_settings()?;
     let mut meter = Meter::default();
+    let monitor = presence::Monitor::start();
     let state = reservation::dir();
     let mut ended: Option<Ended> = None;
-    let beat = |acknowledged: Option<String>, ended: &Option<Ended>| {
+    let mut in_force: Option<(f64, String)> = None;
+    let beat = |acknowledged: Option<String>, ended: &Option<Ended>, in_force: &Option<(f64, String)>| {
         let Some(state) = &state else { return };
         let heartbeat = Heartbeat {
             pid: std::process::id(),
@@ -486,6 +503,8 @@ fn watch(interval: Duration) -> Result<bool, Error> {
             interval_seconds: interval.as_secs(),
             acknowledged,
             ended: ended.clone(),
+            limit: in_force.as_ref().map(|(cores, _)| *cores),
+            limit_reason: in_force.as_ref().map(|(_, reason)| reason.clone()).filter(|reason| !reason.is_empty()),
         };
         if let Err(err) = reservation::write_heartbeat(state, &heartbeat) {
             eprintln!("cannot write the heartbeat in {}: {err}", state.display());
@@ -507,13 +526,20 @@ fn watch(interval: Duration) -> Result<bool, Error> {
         last_kept = kept;
         let reserved = state.as_deref().and_then(|state| reservation::live(state, crate::ledger::now()));
         let mut answer = Answer::default();
+        let limit = monitor.limit(&settings);
+        if let (Some((before, _)), Some((now, reason))) = (&in_force, &limit) {
+            if before != now {
+                println!("shared limit: {before} to {now} cores ({reason})");
+            }
+        }
+        in_force = limit;
         match scan_watched(&dir, &settings) {
             Ok(slices) => {
                 let held = reserved.as_ref().filter(|r| ended.as_ref().is_none_or(|e| e.id != r.id));
                 report(&apply_weights(&settings, &slices, held.map(|r| r.slice.as_str())));
                 let rates = meter.sample(&slices, Instant::now());
-                if let Some(limit) = settings.max_cores {
-                    let announce = |ended: &Option<Ended>| beat(None, ended);
+                if let Some((limit, _)) = in_force.clone() {
+                    let announce = |ended: &Option<Ended>| beat(None, ended, &in_force);
                     answer = keep_limit(
                         &dir,
                         &settings,
@@ -528,8 +554,8 @@ fn watch(interval: Duration) -> Result<bool, Error> {
             }
             Err(err) => eprintln!("{err}"),
         }
-        beat(answer.acknowledged, &ended);
-        std::thread::sleep(interval);
+        beat(answer.acknowledged, &ended, &in_force);
+        monitor.pause(interval);
     }
 }
 
