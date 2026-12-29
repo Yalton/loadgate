@@ -16,6 +16,9 @@
 //! slices by their recent use, so the quotas add up to at most the limit.
 //! Quotas are runtime properties, so when the watcher stops the last ones
 //! stay in force until the slice goes away or the machine restarts.
+//!
+//! `loadgate reserve` (in `reserve`) asks the watcher for a fixed share of
+//! the limit for one run; the two share the state in `reservation`.
 
 use crate::config::{AgentSlices, Config};
 use std::fmt;
@@ -24,7 +27,10 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 mod limit;
-use limit::{plan_limit, Meter};
+pub mod reservation;
+pub mod reserve;
+use limit::{plan_limit, plan_reserved, reservation_in_force, Meter};
+use reservation::{Ended, Heartbeat, Reservation};
 
 pub const UNIT_NAME: &str = "loadgate-slices.service";
 const MARKER: &str = "# Written by `loadgate slices install`.";
@@ -113,6 +119,8 @@ pub struct Slice {
     pub quota_cores: Option<f64>,
     /// Total CPU time used, in microseconds.
     pub usage_usec: Option<u64>,
+    /// Whether any process is in the slice (`cgroup.events`).
+    pub populated: Option<bool>,
 }
 
 /// `cpu.max` is `max 100000` or `<quota> <period>` in microseconds.
@@ -124,6 +132,14 @@ pub fn parse_cpu_max(text: &str) -> Option<f64> {
         return None;
     }
     Some(quota.parse::<f64>().ok()? / period)
+}
+
+/// `populated 1` in `cgroup.events`.
+pub fn parse_populated(cgroup_events: &str) -> Option<bool> {
+    cgroup_events
+        .lines()
+        .find_map(|line| line.strip_prefix("populated "))
+        .map(|value| value.trim() == "1")
 }
 
 pub fn parse_usage_usec(cpu_stat: &str) -> Option<u64> {
@@ -158,11 +174,48 @@ pub fn scan(dir: &Path, patterns: &[String]) -> Result<Vec<Slice>, Error> {
             weight: read("cpu.weight").and_then(|text| text.trim().parse().ok()),
             quota_cores: read("cpu.max").as_deref().and_then(parse_cpu_max),
             usage_usec: read("cpu.stat").as_deref().and_then(parse_usage_usec),
+            populated: read("cgroup.events").as_deref().and_then(parse_populated),
             name,
         });
     }
     slices.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(slices)
+}
+
+/// The pattern of the slices `loadgate reserve` runs commands in.
+fn reserve_pattern(settings: &AgentSlices) -> String {
+    format!("{}_*.slice", settings.reserve_slice_prefix)
+}
+
+/// The slice a reserved run started by process `pid` gets.
+pub fn reserve_slice(settings: &AgentSlices, pid: u32) -> String {
+    format!("{}_{pid}.slice", settings.reserve_slice_prefix)
+}
+
+pub fn is_reserve_slice(settings: &AgentSlices, name: &str) -> bool {
+    matches(&reserve_pattern(settings), name)
+}
+
+/// Every slice the watcher keeps: those matching the patterns, and the
+/// slices of reserved runs.
+pub fn scan_watched(dir: &Path, settings: &AgentSlices) -> Result<Vec<Slice>, Error> {
+    let mut patterns = settings.patterns.clone();
+    patterns.push(reserve_pattern(settings));
+    scan(dir, &patterns)
+}
+
+/// Stop an empty slice and drop its runtime properties, so a slice left by a
+/// reserved run holds no share and leaves no drop-in behind.
+pub fn retire_slice(name: &str) -> Change {
+    let error = systemctl(&["stop", name])
+        .and_then(|()| systemctl(&["revert", name]))
+        .err()
+        .map(|err| err.to_string());
+    Change {
+        slice: name.to_string(),
+        assignment: "stopped (empty reserved-run slice)".to_string(),
+        error,
+    }
 }
 
 fn set_property(name: &str, assignment: &str) -> Result<(), Error> {
@@ -199,38 +252,95 @@ fn apply_one(slice: &str, assignment: String) -> Change {
     }
 }
 
-/// Set the weight on every slice that does not have it yet.
+/// Set the weight on every slice that does not have it yet. Slices of
+/// reserved runs keep the default weight: a low weight would let other
+/// desktop work starve a run whose share is meant to be fixed.
 pub fn apply_weights(settings: &AgentSlices, slices: &[Slice]) -> Vec<Change> {
     slices
         .iter()
+        .filter(|slice| !is_reserve_slice(settings, &slice.name))
         .filter(|slice| slice.weight != Some(settings.cpu_weight))
         .map(|slice| apply_one(&slice.name, format!("CPUWeight={}", settings.cpu_weight)))
         .collect()
 }
 
-fn apply_limit(
-    settings: &AgentSlices,
-    limit: f64,
-    slices: &[Slice],
-    rates: &[Option<f64>],
-) -> Vec<Change> {
-    plan_limit(settings, limit, slices, rates)
-        .into_iter()
-        .map(|(name, cores)| {
-            apply_one(
-                &name,
-                format!("CPUQuota={}%", (cores * 100.0).round() as u64),
-            )
-        })
+fn apply_quotas(plan: Vec<(String, f64)>) -> Vec<Change> {
+    plan.into_iter()
+        .map(|(name, cores)| apply_one(&name, format!("CPUQuota={}%", (cores * 100.0).round() as u64)))
         .collect()
 }
 
-fn locate() -> Result<PathBuf, Error> {
+/// What one round of the shared limit answers a reservation.
+#[derive(Debug, Default)]
+struct Answer {
+    acknowledged: Option<String>,
+}
+
+/// One round of the shared limit. With a live reservation the others share
+/// the rest and the reserved slice gets its cores; the reservation is
+/// acknowledged once the quotas read back are the reservation's. A
+/// reservation the others cannot make room for is ended in `ended`, and
+/// `announce` is called before any quota changes, so `loadgate reserve`
+/// learns why before it sees its quota move. Empty slices of earlier
+/// reserved runs are retired first.
+#[allow(clippy::too_many_arguments)]
+fn keep_limit(
+    dir: &Path,
+    settings: &AgentSlices,
+    limit: f64,
+    scanned: Vec<Slice>,
+    rates: Vec<Option<f64>>,
+    reservation: Option<&Reservation>,
+    ended: &mut Option<Ended>,
+    announce: &dyn Fn(&Option<Ended>),
+) -> Answer {
+    let live = reservation.filter(|r| ended.as_ref().is_none_or(|e| e.id != r.id));
+    let mut slices = Vec::new();
+    let mut kept_rates = Vec::new();
+    for (slice, rate) in scanned.into_iter().zip(rates) {
+        let leftover = is_reserve_slice(settings, &slice.name)
+            && slice.populated == Some(false)
+            && live.is_none_or(|r| r.slice != slice.name);
+        if leftover {
+            report(&[retire_slice(&slice.name)]);
+        } else {
+            slices.push(slice);
+            kept_rates.push(rate);
+        }
+    }
+    let Some(live) = live else {
+        report(&apply_quotas(plan_limit(settings, limit, &slices, &kept_rates)));
+        return Answer::default();
+    };
+    match plan_reserved(settings, limit, &live.slice, live.cores, &slices, &kept_rates) {
+        Ok(plan) => {
+            report(&apply_quotas(plan));
+            let in_force = scan_watched(dir, settings)
+                .map(|now| reservation_in_force(limit, &live.slice, live.cores, &now))
+                .unwrap_or(false);
+            Answer {
+                acknowledged: in_force.then(|| live.id.clone()),
+            }
+        }
+        Err(reason) => {
+            eprintln!("reservation {} ended: {reason}", live.id);
+            *ended = Some(Ended {
+                id: live.id.clone(),
+                reason,
+            });
+            announce(ended);
+            report(&apply_quotas(plan_limit(settings, limit, &slices, &kept_rates)));
+            Answer::default()
+        }
+    }
+}
+
+pub(crate) fn locate() -> Result<PathBuf, Error> {
     let own = std::fs::read_to_string("/proc/self/cgroup").map_err(|_| Error::NoCgroup)?;
     manager_cgroup(&own, Path::new("/sys/fs/cgroup")).ok_or(Error::NoCgroup)
 }
 
-fn load_settings() -> Result<AgentSlices, Error> {
+pub(crate) fn load_settings() -> Result<AgentSlices, Error> {
     Config::load()
         .map(|config| config.agent_slices)
         .map_err(|err| Error::Config(err.to_string()))
@@ -247,7 +357,8 @@ fn report(changes: &[Change]) {
 
 fn status(json: bool) -> Result<bool, Error> {
     let settings = load_settings()?;
-    let slices = scan(&locate()?, &settings.patterns)?;
+    let slices = scan_watched(&locate()?, &settings)?;
+    let reserved = reservation::dir().and_then(|dir| reservation::live(&dir, crate::ledger::now()));
     if json {
         let list: Vec<_> = slices
             .iter()
@@ -264,6 +375,7 @@ fn status(json: bool) -> Result<bool, Error> {
             "cpu_weight": settings.cpu_weight,
             "max_cores": settings.max_cores,
             "slices": list,
+            "reservation": reserved,
         });
         println!("{shown}");
         return Ok(true);
@@ -283,6 +395,16 @@ fn status(json: bool) -> Result<bool, Error> {
     match settings.max_cores {
         Some(cores) => println!("Shared limit: {cores} cores, kept by `loadgate slices watch`."),
         None => println!("Shared limit: none (agent_slices.max_cores is unset)."),
+    }
+    if let Some(reserved) = reserved {
+        println!(
+            "Reserved: {} cores for {} (process {}, `{}`) for {:.0} more seconds.",
+            reserved.cores,
+            reserved.slice,
+            reserved.pid,
+            reserved.command,
+            reserved.deadline - crate::ledger::now()
+        );
     }
     Ok(true)
 }
@@ -310,27 +432,56 @@ fn apply(json: bool) -> Result<bool, Error> {
 }
 
 /// Runs until killed. A configuration that stops parsing keeps the last
-/// good one in force.
+/// good one in force. Each round also keeps a reservation made by
+/// `loadgate reserve` and writes the heartbeat it waits for.
 fn watch(interval: Duration) -> Result<bool, Error> {
     let dir = locate()?;
     let mut settings = load_settings()?;
     let mut meter = Meter::default();
+    let state = reservation::dir();
+    let mut ended: Option<Ended> = None;
+    let beat = |acknowledged: Option<String>, ended: &Option<Ended>| {
+        let Some(state) = &state else { return };
+        let heartbeat = Heartbeat {
+            pid: std::process::id(),
+            at: crate::ledger::now(),
+            interval_seconds: interval.as_secs(),
+            acknowledged,
+            ended: ended.clone(),
+        };
+        if let Err(err) = reservation::write_heartbeat(state, &heartbeat) {
+            eprintln!("cannot write the heartbeat in {}: {err}", state.display());
+        }
+    };
     println!("Watching {} every {}s.", dir.display(), interval.as_secs());
     loop {
         match load_settings() {
             Ok(fresh) => settings = fresh,
             Err(err) => eprintln!("keeping the last good configuration: {err}"),
         }
-        match scan(&dir, &settings.patterns) {
+        let reserved = state.as_deref().and_then(|state| reservation::live(state, crate::ledger::now()));
+        let mut answer = Answer::default();
+        match scan_watched(&dir, &settings) {
             Ok(slices) => {
                 report(&apply_weights(&settings, &slices));
                 let rates = meter.sample(&slices, Instant::now());
                 if let Some(limit) = settings.max_cores {
-                    report(&apply_limit(&settings, limit, &slices, &rates));
+                    let announce = |ended: &Option<Ended>| beat(None, ended);
+                    answer = keep_limit(
+                        &dir,
+                        &settings,
+                        limit,
+                        slices,
+                        rates,
+                        reserved.as_ref(),
+                        &mut ended,
+                        &announce,
+                    );
                 }
             }
             Err(err) => eprintln!("{err}"),
         }
+        beat(answer.acknowledged, &ended);
         std::thread::sleep(interval);
     }
 }
@@ -355,7 +506,7 @@ pub fn unit_text(exe: &Path) -> String {
     )
 }
 
-fn systemctl(args: &[&str]) -> Result<(), Error> {
+pub(crate) fn systemctl(args: &[&str]) -> Result<(), Error> {
     let output = Command::new("systemctl")
         .arg("--user")
         .args(args)
@@ -564,6 +715,7 @@ mod tests {
             std::fs::write(dir.join(name).join("cpu.weight"), format!("{weight}\n")).unwrap();
             std::fs::write(dir.join(name).join("cpu.max"), format!("{max}\n")).unwrap();
             std::fs::write(dir.join(name).join("cpu.stat"), "usage_usec 5\n").unwrap();
+            std::fs::write(dir.join(name).join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
         }
         std::fs::create_dir_all(dir.join("ide_daemon_2.scope")).unwrap();
         let found = scan(&dir, &words(&["agents.slice", "ide_daemon_*"])).unwrap();
@@ -574,6 +726,7 @@ mod tests {
         assert_eq!(found[0].quota_cores, Some(8.0));
         assert_eq!(found[1].quota_cores, None);
         assert_eq!(found[1].usage_usec, Some(5));
+        assert_eq!(found[1].populated, Some(true));
     }
 
     #[test]

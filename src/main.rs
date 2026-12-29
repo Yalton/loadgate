@@ -39,6 +39,9 @@ Commands:
                         also runs when started under the name loadgate-shell)
   capped [--cores N] -- CMD
                         Run CMD locally at low priority on a few cores
+  reserve --cores N [--minutes M] [--json] -- CMD
+                        Run CMD with exactly N cores of the shared agent-slice
+                        limit for up to M minutes (timed runs, benchmarks)
   install               Print the hook settings to add to Claude Code
   install-backstop [--cpu-weight N] [--allowed-cpus LIST] [--force]
                         Write the agents.slice unit and print the session wrapper
@@ -63,6 +66,7 @@ enum Command {
     HookPost,
     Ledger,
     Capped,
+    Reserve,
     Install,
     InstallBackstop,
     Slices,
@@ -86,6 +90,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
         "shell" => Ok(Command::Shell),
         "metered" => Ok(Command::Metered),
         "capped" => Ok(Command::Capped),
+        "reserve" => Ok(Command::Reserve),
         "install" => Ok(Command::Install),
         "install-backstop" => Ok(Command::InstallBackstop),
         "slices" => Ok(Command::Slices),
@@ -154,6 +159,7 @@ fn main() -> ExitCode {
                 }
             }
         },
+        Ok(Command::Reserve) => ExitCode::from(slices::reserve::command(&args[1..])),
         Ok(Command::Install) => ExitCode::from(install::command(&args[1..])),
         Ok(Command::Slices) => ExitCode::from(slices::command(&args[1..])),
         Ok(Command::InstallBackstop) => match backstop::run(&args[1..]) {
@@ -188,6 +194,7 @@ mod tests {
         assert_eq!(parse(&args(&["ledger"])), Ok(Command::Ledger));
         assert_eq!(parse(&args(&["shell", "true"])), Ok(Command::Shell));
         assert_eq!(parse(&args(&["capped", "--", "true"])), Ok(Command::Capped));
+        assert_eq!(parse(&args(&["reserve", "--cores", "2", "--", "true"])), Ok(Command::Reserve));
         assert_eq!(parse(&args(&["install"])), Ok(Command::Install));
         assert_eq!(parse(&args(&["install-backstop"])), Ok(Command::InstallBackstop));
         assert_eq!(parse(&args(&["slices", "watch"])), Ok(Command::Slices));
@@ -210,7 +217,7 @@ mod tests {
 
     #[test]
     fn help_lists_every_subcommand() {
-        for name in ["hook pre", "hook post", "ledger", "capped", "install", "install-backstop", "slices"] {
+        for name in ["hook pre", "hook post", "ledger", "capped", "reserve", "install", "install-backstop", "slices"] {
             assert!(HELP.contains(name), "help is missing '{name}'");
         }
     }

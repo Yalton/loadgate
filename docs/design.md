@@ -448,8 +448,116 @@ The controller keeps these guarantees:
   has no quota until it runs again (`Restart=always`).
 
 `loadgate slices` (or `slices status --json`) shows the matching slices
-with their weight and quota. `loadgate slices apply` sets the weights
-once.
+with their weight and quota, and the reservation in force. `loadgate
+slices apply` sets the weights once.
+
+## Reserved runs
+
+A timed run, such as a game benchmark, cannot be measured inside the
+shared limit: its slice's quota follows its use and that of the others, so
+it changes during the run. `loadgate reserve --cores N [--minutes M]
+[--json] -- COMMAND` gives one run a fixed share of the limit.
+
+The command runs in the slice `<reserve_slice_prefix>_<pid>.slice`
+(default prefix `loadgate_reserve`). The watcher scans slices with that
+prefix whatever the patterns say. While the reservation is live it holds
+that slice at exactly N cores and shares only `max_cores - N` among the
+others with the usual controller, so the sum never goes above
+`max_cores`. The reserved slice keeps the default CPU weight of 100: a
+quota is only a ceiling, and the low agent weight would let other desktop
+work take the cores the run was given.
+
+The two processes share three files in `<state dir>/reserve/`:
+
+- `reservation.json`, written by `loadgate reserve`: id, process, slice,
+  cores, deadline and command.
+- `lock`. `loadgate reserve` holds an open-file-description lock on it
+  (`F_OFD_SETLK`) while the reservation lasts. The kernel drops the lock
+  when that process dies, however it dies. A reservation is live only
+  while the lock is held and the deadline is ahead, and only one can be
+  live. The watcher looks at the lock with `F_OFD_GETLK` and never takes
+  it, so it cannot turn a new reservation away.
+- `watcher.json`, written by the watcher every round: its process, the
+  time, its interval, the id of the reservation it has put in force, and
+  the last reservation it ended, with the reason.
+
+`loadgate reserve` works as follows:
+
+1. It checks the request against `reserve_max_cores` (default two thirds
+   of `max_cores`) and `reserve_max_minutes` (default 15). It refuses
+   without a shared limit or without a fresh watcher heartbeat. An older
+   watcher writes none.
+2. It takes the lock, or names the reservation already running. It
+   counts the other slices and refuses when they could not each keep
+   `min_cores` beside N cores.
+3. It writes the reservation and waits for the watcher. In its next round
+   the watcher lowers the others, decreases first, and then sets the
+   reserved slice to N. `set-property` works before the slice exists.
+   The watcher then reads the quotas back, and acknowledges the
+   reservation only if the others add up to no more than `max_cores - N`
+   and the reserved slice reads N.
+4. It starts the command as its child,
+   `systemd-run --user --scope --slice=<slice> -- COMMAND`. The child
+   inherits the terminal, environment, display and working directory.
+   Signals a process sends to `loadgate reserve` are passed on. Signals
+   from the terminal (Ctrl-C, hangup) already reach the command. The exit
+   status is the command's, or 128 plus the signal that killed it.
+5. Five times a second it checks for an end: the time limit, the command
+   ending, a hangup (the terminal closed), the watcher ending the
+   reservation, or a heartbeat older than three intervals and five
+   seconds (the watcher stopped). It also reads the slice's `cpu.max`. A
+   quota other than N, seen twice in a row while the reservation is live,
+   marks the measurement as not counting.
+6. At an end it records the slice's `cpu.stat`, removes the reservation and
+   drops the lock. A command still running goes on as an ordinary member
+   of the shared limit. When the command exits, an empty slice is stopped
+   and its runtime drop-ins removed (`systemctl --user stop` and
+   `revert`). The watcher does the same for an empty reserved-run slice
+   that is not live, for example after `loadgate reserve` was killed.
+
+If `loadgate reserve` is killed, the lock goes with it. The watcher's
+next round finds the reservation dead, removes the file and shares the
+limit as usual; the command keeps running at a normal share. If the
+watcher is restarted during a reservation, the new process reads the
+file and the lock and keeps the reservation. If the watcher stays away,
+the quotas stay as they were, still adding up to no more than the limit,
+and the reservation ends. If a new agent slice appears and the others
+can no longer keep `min_cores`, the watcher ends the reservation and
+says why. It writes that reason before it changes any quota.
+
+The closing report goes to stderr; `--json` makes it one JSON object. It
+covers the reserved time and the rest of the run separately. For each, it
+gives the share of the slice's 100 ms CPU periods in which it was
+throttled (`nr_throttled / nr_periods`), the throttled time, and the
+average cores used. It also says whether the share stayed fixed. A run
+throttled at its fixed quota is still comparable with other runs at that
+quota; one whose quota moved is not.
+
+Exit status: the command's own; 2 for bad arguments or configuration; 75
+when the reservation cannot be made now (another one is running, no room,
+or no watcher), so the command did not run; 126 when the command could not
+be started.
+
+Checked on 2026-12-28 with a second watcher on its own configuration and
+state directory (`LOADGATE_CONFIG`, `LOADGATE_STATE_DIR`). It ran with a
+3-core limit, `min_cores` 0.5 and two scratch slices each running one
+busy loop. A sampler read the summed `cpu.max` twice a second, and the sum
+never went above the limit. The cases checked:
+
+- A whole run, and a run throttled at its quota (60 of 62 periods).
+- The time limit running out while the command went on.
+- A second reservation turned away, with exit status 75.
+- No room for the others, with exit status 75.
+- Limits from the configuration exceeded, with exit status 2.
+- A signal passed on to the command (exit status 143), and Ctrl-C on a
+  pseudo-terminal (exit status 130).
+- A closed terminal while the command ignored the hangup.
+- `loadgate reserve` killed with SIGKILL.
+- The watcher restarted mid-reservation: the reservation held, and the
+  report said the measurement counts.
+- The watcher stopped for good.
+- A new slice appearing that left no room for `min_cores`.
+- The environment, display and working directory reaching the command.
 
 ## Configuration
 
@@ -468,6 +576,10 @@ patterns   = ["agents.slice", "ide_agents.slice", "ide_ptys_daemon_*.slice"]
 cpu_weight = 20                  # default 20
 # max_cores = 12                 # one limit for all matching slices together; unset: none
 min_cores  = 1                   # each slice keeps at least this under the limit
+
+# reserve_max_cores = 8          # most one `loadgate reserve` may take; default two thirds of max_cores
+reserve_max_minutes = 15         # longest reservation; the command then goes on at a normal share
+reserve_slice_prefix = "loadgate_reserve"   # reserved runs get <prefix>_<pid>.slice; underscores, no dashes
 
 [agent_slices.slice_max_cores]   # optional ceilings inside the shared limit
 "agents.slice" = 8
