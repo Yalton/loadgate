@@ -161,6 +161,25 @@ fn start_pipe() -> Option<(OwnedFd, OwnedFd)> {
     }
 }
 
+/// The `systemd-run` command line that runs `shell -c script` in `unit`
+/// inside the builds slice, through `loadgate scope-started FD`. systemd 254
+/// and later expand `$VAR` in the command line unless told not to, which
+/// would change the command; an older systemd rejects the option and the
+/// build runs outside the slice.
+fn scope_command(builds: &Builds, unit: &str, exe: &Path, fd: i32, shell: &OsStr, script: &str) -> Vec<std::ffi::OsString> {
+    let mut line: Vec<std::ffi::OsString> = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no"]
+        .iter()
+        .map(Into::into)
+        .collect();
+    line.push(format!("--slice={}", builds.slice).into());
+    line.push(format!("--unit={unit}").into());
+    line.push("--".into());
+    line.push(exe.into());
+    line.extend(["scope-started".into(), fd.to_string().into(), "--".into()]);
+    line.extend([shell.into(), "-c".into(), script.into()]);
+    line
+}
+
 impl Host for Linux {
     fn memory(&self) -> Memory {
         Memory {
@@ -185,17 +204,9 @@ impl Host for Linux {
         let exe = std::env::current_exe().map_err(|err| format!("cannot find loadgate itself: {err}"))?;
         let (read, write) = start_pipe().ok_or("cannot make a pipe")?;
         let unit = unit_name();
-        let mut command = Command::new("systemd-run");
-        command
-            .args(["--user", "--scope", "--quiet", "--collect"])
-            .arg(format!("--slice={}", builds.slice))
-            .arg(format!("--unit={unit}"))
-            .arg("--")
-            .arg(&exe)
-            .args(["scope-started", &write.as_raw_fd().to_string(), "--"])
-            .arg(shell)
-            .arg("-c")
-            .arg(script);
+        let line = scope_command(builds, &unit, &exe, write.as_raw_fd(), shell, script);
+        let mut command = Command::new(&line[0]);
+        command.args(&line[1..]);
         let mut child = command.spawn().map_err(|err| format!("cannot start systemd-run: {err}"))?;
         // Only the child may hold the write end, so the read below ends
         // when the child writes or exits without writing.
@@ -330,6 +341,16 @@ mod tests {
         let unlimited = Builds { memory_high_gb: None, swap_max_gb: None, ..builds };
         assert_eq!(assignments(Some(&dir), &unlimited), ["MemorySwapMax=infinity"]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn builds_host_scope_command_keeps_the_script_unexpanded() {
+        let script = "echo \"$ORIGIN\" ${HOME:+x}";
+        let line = scope_command(&Builds::default(), "u.scope", Path::new("/bin/loadgate"), 5, OsStr::new("/bin/sh"), script);
+        let words: Vec<String> = line.iter().map(|word| word.to_string_lossy().into_owned()).collect();
+        assert!(words.contains(&"--expand-environment=no".to_string()));
+        assert!(words.contains(&"--slice=builds.slice".to_string()) && words.contains(&"--unit=u.scope".to_string()));
+        assert_eq!(&words[words.len() - 7..], ["/bin/loadgate", "scope-started", "5", "--", "/bin/sh", "-c", script]);
     }
 
     #[test]

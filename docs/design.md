@@ -611,7 +611,10 @@ The `[builds]` table switches it on (`memory_max_gb` set). Then:
   byte to it inside the scope and then becomes the shell, so the process id,
   signals and exit status stay the command's. Without that byte, the scope
   was not made and the build runs as before, with a one-line note on
-  stderr. A command that already runs inside the builds slice is not
+  stderr. `systemd-run` gets `--expand-environment=no`: systemd 254 and
+  later would otherwise expand `$VAR` in the command text before the shell
+  sees it. An older systemd rejects the option, and its builds run outside
+  the slice. A command that already runs inside the builds slice is not
   wrapped again.
 - **Peak memory.** Every run records `max_rss`, the largest resident
   memory of one of its processes (`getrusage`). A build in the slice also
