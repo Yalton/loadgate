@@ -15,6 +15,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
+mod report;
+
 pub const KEPT_RUNS: usize = 8;
 pub const FORGET_AFTER_SECONDS: f64 = 30.0 * 24.0 * 3600.0;
 /// `runs.log` is moved to `runs.log.1` once it is larger than this.
@@ -540,6 +542,9 @@ fn repository_note(root: Option<&Path>) -> String {
 /// `loadgate ledger` and `loadgate ledger forget SIGNATURE`. Returns the
 /// process exit code.
 pub fn command(args: &[String]) -> u8 {
+    if args.first().map(String::as_str) == Some("report") {
+        return report::command(&args[1..]);
+    }
     let dir = match state_dir() {
         Some(dir) => dir,
         None => {
@@ -592,11 +597,11 @@ pub fn command(args: &[String]) -> u8 {
             }
         }
         Some("-h") | Some("--help") => {
-            print!("Usage: loadgate ledger\n       loadgate ledger forget SIGNATURE\n");
+            print!("Usage: loadgate ledger\n       loadgate ledger forget SIGNATURE\n       loadgate ledger report [--since DURATION] [--by signature|project|session] [--top N] [--json]\n");
             0
         }
         Some(other) => {
-            eprintln!("loadgate ledger: unknown argument '{other}'\nUsage: loadgate ledger [forget SIGNATURE]");
+            eprintln!("loadgate ledger: unknown argument '{other}'\nUsage: loadgate ledger [forget SIGNATURE | report ...]");
             2
         }
     }
