@@ -2,6 +2,7 @@
 //! section "Configuration". A missing file means defaults.
 
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -20,6 +21,78 @@ pub struct Config {
     pub offload_command: Option<String>,
     /// Default core quota for `loadgate capped`.
     pub capped_cores: u32,
+    /// The `[agent_slices]` table: what `loadgate slices` applies.
+    pub agent_slices: AgentSlices,
+}
+
+/// Systemd user slices that hold agent sessions, whatever started them, and
+/// the CPU settings `loadgate slices` keeps on them. See docs/design.md
+/// section "Agent slices".
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentSlices {
+    /// Slice unit names; `*` matches any run of characters, `?` one.
+    pub patterns: Vec<String>,
+    /// CPUWeight for every matching slice (desktop applications have 100).
+    pub cpu_weight: u32,
+    /// One limit in cores for all matching slices together. None: no limit.
+    pub max_cores: Option<f64>,
+    /// Cores each matching slice keeps under the shared limit, so no agent
+    /// session stalls; lowered when the slices cannot all have it.
+    pub min_cores: f64,
+    /// Per-slice ceilings inside the shared limit, keyed by pattern.
+    pub slice_max_cores: BTreeMap<String, f64>,
+}
+
+impl Default for AgentSlices {
+    fn default() -> AgentSlices {
+        AgentSlices {
+            patterns: Vec::new(),
+            cpu_weight: 20,
+            max_cores: None,
+            min_cores: 1.0,
+            slice_max_cores: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAgentSlices {
+    patterns: Option<Vec<String>>,
+    cpu_weight: Option<u32>,
+    max_cores: Option<f64>,
+    min_cores: Option<f64>,
+    slice_max_cores: Option<BTreeMap<String, f64>>,
+}
+
+impl RawAgentSlices {
+    fn resolve(self) -> Result<AgentSlices, String> {
+        let defaults = AgentSlices::default();
+        let cpu_weight = self.cpu_weight.unwrap_or(defaults.cpu_weight);
+        if !(1..=10000).contains(&cpu_weight) {
+            return Err(format!("agent_slices.cpu_weight must be 1 to 10000, not {cpu_weight}"));
+        }
+        let positive = |name: &str, value: f64| {
+            if value.is_finite() && value > 0.0 {
+                Ok(value)
+            } else {
+                Err(format!("{name} must be a number of cores above 0, not {value}"))
+            }
+        };
+        let max_cores = self.max_cores.map(|value| positive("agent_slices.max_cores", value)).transpose()?;
+        let min_cores = positive("agent_slices.min_cores", self.min_cores.unwrap_or(defaults.min_cores))?;
+        let slice_max_cores = self.slice_max_cores.unwrap_or_default();
+        for (pattern, cores) in &slice_max_cores {
+            positive(&format!("agent_slices.slice_max_cores.\"{pattern}\""), *cores)?;
+        }
+        Ok(AgentSlices {
+            patterns: self.patterns.unwrap_or_default(),
+            cpu_weight,
+            max_cores,
+            min_cores,
+            slice_max_cores,
+        })
+    }
 }
 
 /// The file as written; every key is optional.
@@ -31,12 +104,13 @@ struct RawConfig {
     saturate_cores: Option<f64>,
     offload_command: Option<String>,
     capped_cores: Option<u32>,
+    agent_slices: Option<RawAgentSlices>,
 }
 
 #[derive(Debug)]
 pub enum ConfigError {
     Read(PathBuf, std::io::Error),
-    Parse(PathBuf, toml::de::Error),
+    Parse(PathBuf, String),
 }
 
 impl fmt::Display for ConfigError {
@@ -60,12 +134,13 @@ impl Config {
             saturate_cores: 0.75 * cores as f64,
             offload_command: None,
             capped_cores: 4,
+            agent_slices: AgentSlices::default(),
         }
     }
 
     /// Parse the text of a config file; keys left out keep their defaults.
-    pub fn from_toml(text: &str, cores: usize) -> Result<Config, toml::de::Error> {
-        let raw: RawConfig = toml::from_str(text)?;
+    pub fn from_toml(text: &str, cores: usize) -> Result<Config, String> {
+        let raw: RawConfig = toml::from_str(text).map_err(|err| err.to_string())?;
         let defaults = Config::defaults(cores);
         Ok(Config {
             load_threshold: raw.load_threshold.unwrap_or(defaults.load_threshold),
@@ -77,6 +152,7 @@ impl Config {
                 .map(|command| command.trim().to_string())
                 .filter(|command| !command.is_empty()),
             capped_cores: raw.capped_cores.unwrap_or(defaults.capped_cores),
+            agent_slices: raw.agent_slices.unwrap_or_default().resolve()?,
         })
     }
 
@@ -196,6 +272,48 @@ capped_cores       = 4
     fn missing_file_gives_defaults() {
         let path = Path::new("/nonexistent/loadgate/config.toml");
         assert_eq!(Config::load_from(path, 16).unwrap(), Config::defaults(16));
+    }
+
+    #[test]
+    fn agent_slices_default_to_no_patterns_and_no_limit() {
+        let slices = Config::defaults(16).agent_slices;
+        assert!(slices.patterns.is_empty());
+        assert_eq!(slices.cpu_weight, 20);
+        assert_eq!(slices.max_cores, None);
+        assert_eq!(slices.min_cores, 1.0);
+    }
+
+    #[test]
+    fn agent_slices_table_parses() {
+        let text = r#"
+[agent_slices]
+patterns = ["agents.slice", "ide_daemon_*.slice"]
+cpu_weight = 25
+max_cores = 12
+min_cores = 0.5
+
+[agent_slices.slice_max_cores]
+"agents.slice" = 8
+"#;
+        let slices = Config::from_toml(text, 16).unwrap().agent_slices;
+        assert_eq!(slices.patterns, ["agents.slice", "ide_daemon_*.slice"]);
+        assert_eq!(slices.cpu_weight, 25);
+        assert_eq!(slices.max_cores, Some(12.0));
+        assert_eq!(slices.min_cores, 0.5);
+        assert_eq!(slices.slice_max_cores.get("agents.slice"), Some(&8.0));
+    }
+
+    #[test]
+    fn bad_agent_slices_values_are_rejected() {
+        for bad in [
+            "[agent_slices]\ncpu_weight = 0\n",
+            "[agent_slices]\nmax_cores = 0\n",
+            "[agent_slices]\nmin_cores = -1\n",
+            "[agent_slices]\nmax_core = 4\n",
+            "[agent_slices.slice_max_cores]\n\"a.slice\" = 0\n",
+        ] {
+            assert!(Config::from_toml(bad, 16).is_err(), "accepted {bad}");
+        }
     }
 
     #[test]

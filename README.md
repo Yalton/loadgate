@@ -52,6 +52,7 @@ cargo test && cargo build --release && ./target/release/loadgate --help
 | `loadgate capped [--cores N] -- CMD` | Run CMD locally at low priority on a few cores |
 | `loadgate install [--apply [--record-only]]` | Print, or make, the Claude Code settings changes |
 | `loadgate install-backstop [--max-cores N] [--cpu-weight N] [--allowed-cpus LIST]` | Write the `agents.slice` unit and print the session wrapper |
+| `loadgate slices [status\|apply\|watch\|install] [--json]` | Keep the low CPU weight, and an optional shared core limit, on agent slices of any name |
 
 ## Setting it up
 
@@ -278,6 +279,35 @@ Measured: 16 busy loops inside the slice used 7.9 cores. Sessions only
 count if they are started inside the slice, so every way of starting one
 (the `claude` function above, aliases, launchers) has to go through
 `systemd-run --user --scope --slice=agents.slice`.
+
+### Agent slices of other programs
+
+Some IDEs and harnesses start agents in user slices of their own, and the
+name of one may change each time its daemon starts. Name them with
+patterns in the configuration, then install the watcher:
+
+```toml
+[agent_slices]
+patterns = ["agents.slice", "ide_agents.slice", "ide_ptys_daemon_*.slice"]
+# max_cores = 12            # one limit for all of them together; unset: none
+
+[agent_slices.slice_max_cores]
+"agents.slice" = 8          # optional ceiling for one slice inside the limit
+```
+
+```bash
+loadgate slices install     # writes and starts ~/.config/systemd/user/loadgate-slices.service
+loadgate slices             # matching slices, their weight and quota
+```
+
+The watcher sets `CPUWeight` (default 20) on each matching slice within
+3 seconds of it appearing. When `max_cores` is set, it also splits that
+many cores across the slices every round by their recent use. Every slice
+keeps at least `min_cores` (default 1), and the quotas never add up to
+more than the limit. A quota on each slice alone could not do this,
+because sibling slices do not share one. `docs/design.md`, "Agent slices",
+has the details. To remove it: `systemctl --user disable --now
+loadgate-slices.service`, then delete the unit file.
 
 ## The capped runner
 
