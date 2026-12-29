@@ -380,7 +380,15 @@ fn status(json: bool) -> Result<bool, Error> {
     let settings = load_settings()?;
     let slices = scan_watched(&locate()?, &settings)?;
     let reserved = reservation::dir().and_then(|dir| reservation::live(&dir, crate::ledger::now()));
+    let outside: Vec<builds::Move> = Config::load()
+        .ok()
+        .map(|config| builds::find_builds(&config.builds, &|cgroup| in_agent_slice(&settings, cgroup)))
+        .unwrap_or_default();
     if json {
+        let moves: Vec<_> = outside
+            .iter()
+            .map(|group| serde_json::json!({ "root": group.root, "name": group.root_name, "pids": group.pids }))
+            .collect();
         let list: Vec<_> = slices
             .iter()
             .map(|slice| {
@@ -397,6 +405,7 @@ fn status(json: bool) -> Result<bool, Error> {
             "max_cores": settings.max_cores,
             "slices": list,
             "reservation": reserved,
+            "builds_outside": moves,
         });
         println!("{shown}");
         return Ok(true);
@@ -425,6 +434,14 @@ fn status(json: bool) -> Result<bool, Error> {
             reserved.pid,
             reserved.command,
             reserved.deadline - crate::ledger::now()
+        );
+    }
+    for group in &outside {
+        println!(
+            "Build outside the builds slice: {} ({}) with {} process(es) in an agent slice; the watcher moves it.",
+            group.root_name,
+            group.root,
+            group.pids.len()
         );
     }
     Ok(true)
@@ -475,6 +492,7 @@ fn watch(interval: Duration) -> Result<bool, Error> {
         }
     };
     println!("Watching {} every {}s.", dir.display(), interval.as_secs());
+    start_mover();
     loop {
         match load_settings() {
             Ok(fresh) => settings = fresh,
@@ -508,6 +526,50 @@ fn watch(interval: Duration) -> Result<bool, Error> {
         }
         beat(answer.acknowledged, &ended);
         std::thread::sleep(interval);
+    }
+}
+
+/// How often the mover reads the configuration again.
+const MOVER_RELOAD: Duration = Duration::from_secs(5);
+
+/// Whether a cgroup path under the user manager lies in an agent slice: its
+/// top slice matches the patterns, and it is not the slice of a reserved run.
+fn in_agent_slice(settings: &AgentSlices, cgroup: &str) -> bool {
+    let top = cgroup.trim_start_matches('/').split('/').next().unwrap_or("");
+    settings.patterns.iter().any(|pattern| matches(pattern, top)) && !is_reserve_slice(settings, top)
+}
+
+/// Move build processes into the builds slice on a thread of its own, more
+/// often than the CPU rounds: a build moved late leaves the memory it has
+/// already used charged to the slice it came from. See docs/design.md
+/// section "Builds slice".
+fn start_mover() {
+    let spawned = std::thread::Builder::new().name("loadgate-mover".to_string()).spawn(|| {
+        let mut loaded: Option<(Instant, Config)> = None;
+        let mut mover = builds::Mover::default();
+        loop {
+            if loaded.as_ref().is_none_or(|(at, _)| at.elapsed() >= MOVER_RELOAD) {
+                match Config::load() {
+                    Ok(config) => loaded = Some((Instant::now(), config)),
+                    Err(err) => {
+                        eprintln!("mover: keeping the last good configuration: {err}");
+                        loaded = loaded.map(|(_, config)| (Instant::now(), config));
+                    }
+                }
+            }
+            let Some((_, config)) = &loaded else {
+                std::thread::sleep(MOVER_RELOAD);
+                continue;
+            };
+            let settings = &config.agent_slices;
+            for line in mover.sweep(&config.builds, &|cgroup| in_agent_slice(settings, cgroup)) {
+                println!("{line}");
+            }
+            std::thread::sleep(Duration::from_secs_f64(config.builds.move_every_seconds));
+        }
+    });
+    if let Err(err) = spawned {
+        eprintln!("cannot start the build mover: {err}");
     }
 }
 
@@ -704,6 +766,17 @@ mod tests {
         let own = reserve_slice(&settings, 7);
         assert_eq!(wanted_weight(&settings, &own, None), None);
         assert_eq!(wanted_weight(&settings, &own, Some(&own)), Some(DEFAULT_WEIGHT));
+    }
+
+    #[test]
+    fn the_mover_takes_builds_only_from_agent_slices() {
+        let settings = AgentSlices { patterns: words(&["agents.slice", "orca_ptys_*.slice"]), ..AgentSlices::default() };
+        assert!(in_agent_slice(&settings, "/orca_ptys_a.slice/orca_provider_1.scope"));
+        assert!(in_agent_slice(&settings, "/agents.slice/run-1.scope"));
+        assert!(!in_agent_slice(&settings, "/app.slice/app-steam.scope"));
+        assert!(!in_agent_slice(&settings, "/session.slice/org.gnome.Shell.scope"));
+        let reserved = format!("/{}/run.scope", reserve_slice(&settings, 3));
+        assert!(!in_agent_slice(&settings, &reserved));
     }
 
     #[test]

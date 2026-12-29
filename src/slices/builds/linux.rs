@@ -144,13 +144,16 @@ impl Linux {
     }
 }
 
-/// A unit name nobody else uses: this process and the time.
-fn unit_name() -> String {
-    let micros = std::time::SystemTime::now()
+fn micros() -> u128 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_micros())
-        .unwrap_or(0);
-    format!("loadgate-build-{}-{micros}.scope", std::process::id())
+        .unwrap_or(0)
+}
+
+/// A unit name nobody else uses: this process and the time.
+fn unit_name() -> String {
+    format!("loadgate-build-{}-{}.scope", std::process::id(), micros())
 }
 
 /// A pipe whose write end the child inherits and whose read end it does not.
@@ -349,6 +352,233 @@ impl RunWatch for Sampler {
     }
 }
 
+/// The processes in the agent slices, listed from their cgroups once per
+/// round, so the cost follows the agents' processes rather than all of
+/// /proc; names and parents (of any process) and cgroups are read from
+/// /proc when first asked for.
+pub struct ProcFs {
+    /// The user manager's cgroup directory.
+    dir: PathBuf,
+    /// The agent slices directly under it.
+    agent_slices: Vec<String>,
+    /// The user manager's cgroup path as /proc/PID/cgroup shows it.
+    manager: String,
+    stats: std::cell::RefCell<StatCache>,
+}
+
+/// How long a process counts as new: its name and parent are read again
+/// every round until then, since a new process usually execs its program
+/// (a shell becoming cargo) a moment after it starts. Older processes are
+/// read again this often only, which keeps a round cheap with hundreds of
+/// agent processes. A process that execs into a build later is caught
+/// within this time; exec has freed what it used before.
+const SETTLED: Duration = Duration::from_secs(5);
+/// Entries not used for this long are dropped.
+const FORGET: Duration = Duration::from_secs(60);
+
+struct Seen {
+    stat: Option<(u32, String)>,
+    first: std::time::Instant,
+    read: std::time::Instant,
+    used: std::time::Instant,
+}
+
+/// Names and parents read from /proc/PID/stat, kept from round to round.
+#[derive(Default)]
+pub struct StatCache {
+    seen: std::collections::HashMap<u32, Seen>,
+}
+
+impl StatCache {
+    fn get(&mut self, pid: u32) -> Option<(u32, String)> {
+        let now = std::time::Instant::now();
+        let read = || std::fs::read_to_string(format!("/proc/{pid}/stat")).ok().as_deref().and_then(parse_stat);
+        let seen = self.seen.entry(pid).or_insert_with(|| Seen { stat: read(), first: now, read: now, used: now });
+        let new = now.duration_since(seen.first) < SETTLED;
+        if (new || now.duration_since(seen.read) >= SETTLED) && seen.read != now {
+            seen.stat = read();
+            seen.read = now;
+        }
+        seen.used = now;
+        seen.stat.clone()
+    }
+
+    fn forget_old(&mut self) {
+        let now = std::time::Instant::now();
+        self.seen.retain(|_, seen| now.duration_since(seen.used) < FORGET && seen.stat.is_some());
+    }
+}
+
+/// Parent and name from /proc/PID/stat: `PID (NAME) STATE PPID ...`. The
+/// name may hold spaces and parentheses, so it ends at the last `)`.
+pub fn parse_stat(stat: &str) -> Option<(u32, String)> {
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    let name = stat.get(open + 1..close)?.to_string();
+    let mut rest = stat.get(close + 1..)?.split_whitespace();
+    let _state = rest.next()?;
+    Some((rest.next()?.parse().ok()?, name))
+}
+
+impl ProcFs {
+    pub fn new(dir: &Path, in_agent_slice: &dyn Fn(&str) -> bool, cache: StatCache) -> Option<ProcFs> {
+        let manager = dir.strip_prefix("/sys/fs/cgroup").ok()?.to_str()?;
+        let agent_slices = std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| in_agent_slice(&format!("/{name}")))
+            .collect();
+        Some(ProcFs {
+            dir: dir.to_path_buf(),
+            agent_slices,
+            manager: format!("/{}", manager.trim_start_matches('/')),
+            stats: std::cell::RefCell::new(cache),
+        })
+    }
+
+    /// The cache, to keep for the next round.
+    pub fn into_cache(self) -> StatCache {
+        let mut cache = self.stats.into_inner();
+        cache.forget_old();
+        cache
+    }
+
+    fn stat(&self, pid: u32) -> Option<(u32, String)> {
+        self.stats.borrow_mut().get(pid)
+    }
+}
+
+impl super::Procs for ProcFs {
+    fn pids(&self) -> Vec<u32> {
+        let mut pids = Vec::new();
+        let mut pending: Vec<PathBuf> = self.agent_slices.iter().map(|name| self.dir.join(name)).collect();
+        while let Some(dir) = pending.pop() {
+            if let Ok(text) = std::fs::read_to_string(dir.join("cgroup.procs")) {
+                pids.extend(text.lines().filter_map(|line| line.trim().parse::<u32>().ok()));
+            }
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                // The file type from the directory entry: no stat per file.
+                pending.extend(
+                    entries
+                        .flatten()
+                        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                        .map(|entry| entry.path()),
+                );
+            }
+        }
+        pids
+    }
+
+    fn parent(&self, pid: u32) -> Option<u32> {
+        self.stat(pid).map(|(parent, _)| parent)
+    }
+
+    fn name(&self, pid: u32) -> Option<String> {
+        self.stat(pid).map(|(_, name)| name)
+    }
+
+    fn args(&self, pid: u32) -> Vec<String> {
+        std::fs::read(format!("/proc/{pid}/cmdline"))
+            .map(|bytes| {
+                bytes
+                    .split(|&byte| byte == 0)
+                    .filter(|arg| !arg.is_empty())
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn cgroup(&self, pid: u32) -> Option<String> {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+        let path = text.lines().find_map(|line| line.strip_prefix("0::"))?;
+        let inside = path.strip_prefix(&self.manager)?;
+        inside.starts_with('/').then(|| inside.to_string())
+    }
+}
+
+/// The `busctl` call that makes a scope named `unit` in `slice` and moves
+/// `pids` into it: systemd's StartTransientUnit with a PIDs property, so
+/// systemd owns the move and the new scope, as for `systemd-run --scope`.
+/// The scope is collected even when it failed: nobody waits to read it.
+pub fn move_command(unit: &str, slice: &str, description: &str, pids: &[u32]) -> Vec<String> {
+    let mut line: Vec<String> = [
+        "busctl",
+        "--user",
+        "call",
+        "org.freedesktop.systemd1",
+        "/org/freedesktop/systemd1",
+        "org.freedesktop.systemd1.Manager",
+        "StartTransientUnit",
+        "ssa(sv)a(sa(sv))",
+    ]
+    .iter()
+    .map(|word| word.to_string())
+    .collect();
+    line.extend([unit.to_string(), "fail".to_string(), "4".to_string()]);
+    line.extend(["Slice", "s", slice].iter().map(|word| word.to_string()));
+    line.extend(["Description", "s", description].iter().map(|word| word.to_string()));
+    line.extend(["CollectMode", "s", "inactive-or-failed"].iter().map(|word| word.to_string()));
+    line.extend(["PIDs".to_string(), "au".to_string(), pids.len().to_string()]);
+    line.extend(pids.iter().map(u32::to_string));
+    line.push("0".to_string());
+    line
+}
+
+fn run_move(unit: &str, slice: &str, description: &str, pids: &[u32]) -> Result<(), String> {
+    let line = move_command(unit, slice, description, pids);
+    let output = Command::new(&line[0])
+        .args(&line[1..])
+        .output()
+        .map_err(|err| format!("cannot run busctl: {err}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    }
+}
+
+/// The groups `move_builds` would move now, reading /proc through `cache`.
+pub fn find_builds(builds: &Builds, in_agent_slice: &dyn Fn(&str) -> bool, cache: &mut StatCache) -> Vec<super::Move> {
+    let Ok(manager) = crate::slices::locate() else { return Vec::new() };
+    let Some(procs) = ProcFs::new(&manager, in_agent_slice, std::mem::take(cache)) else { return Vec::new() };
+    let moves = super::plan_moves(&procs, builds, in_agent_slice);
+    *cache = procs.into_cache();
+    moves
+}
+
+/// One round of moving: find build processes in agent slices and move each
+/// group into a new scope in the builds slice. A process that ended in the
+/// meantime makes systemd refuse the whole group, so a refused group is
+/// tried again with the processes still alive. Returns a line per group.
+pub fn move_builds(builds: &Builds, in_agent_slice: &dyn Fn(&str) -> bool, cache: &mut StatCache) -> Vec<String> {
+    let mut lines = Vec::new();
+    for group in find_builds(builds, in_agent_slice, cache) {
+        let unit = format!("loadgate-moved-{}-{}.scope", group.root, micros());
+        let description = format!("Build moved by loadgate: {} ({})", group.root_name, group.root);
+        let mut result = run_move(&unit, &builds.slice, &description, &group.pids);
+        if result.is_err() {
+            let alive: Vec<u32> = group.pids.iter().copied().filter(|pid| Path::new(&format!("/proc/{pid}")).exists()).collect();
+            if !alive.is_empty() && alive != group.pids {
+                result = run_move(&unit, &builds.slice, &description, &alive);
+            }
+        }
+        lines.push(match result {
+            Ok(()) => format!(
+                "moved {} ({}) and {} more into {}",
+                group.root_name,
+                group.root,
+                group.pids.len().saturating_sub(1),
+                builds.slice
+            ),
+            Err(err) => format!("could not move {} ({}): {err}", group.root_name, group.root),
+        });
+    }
+    lines
+}
+
 /// `loadgate scope-started FD -- PROGRAM ARGS...`, see `super::scope_started`.
 pub fn scope_started(args: &[String]) -> u8 {
     let (fd, program) = match args {
@@ -442,5 +672,32 @@ mod tests {
     fn builds_host_sizes_are_whole_pages() {
         assert_eq!(bytes(0.1) % PAGE, 0);
         assert_eq!(bytes(30.0), 30 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn builds_host_reads_parent_and_name_from_stat() {
+        assert_eq!(parse_stat("42 (cargo) S 7 42 7 0"), Some((7, "cargo".to_string())));
+        assert_eq!(parse_stat("43 (a b) (c)) R 9 1"), Some((9, "a b) (c)".to_string())));
+        assert_eq!(parse_stat("garbage"), None);
+    }
+
+    #[test]
+    fn builds_host_keeps_names_between_rounds_and_forgets_ended_processes() {
+        let mut cache = StatCache::default();
+        let me = std::process::id();
+        let (parent, name) = cache.get(me).expect("this process");
+        assert_eq!(parent, std::os::unix::process::parent_id());
+        assert!(!name.is_empty());
+        assert_eq!(cache.get(u32::MAX - 1), None);
+        cache.forget_old();
+        assert!(cache.seen.contains_key(&me) && !cache.seen.contains_key(&(u32::MAX - 1)));
+    }
+
+    #[test]
+    fn builds_host_moves_a_group_through_start_transient_unit() {
+        let line = move_command("u.scope", "builds.slice", "Build moved", &[15, 16]);
+        assert_eq!(&line[6..11], ["StartTransientUnit", "ssa(sv)a(sa(sv))", "u.scope", "fail", "4"]);
+        assert_eq!(&line[line.len() - 6..], ["PIDs", "au", "2", "15", "16", "0"]);
+        assert!(line.windows(3).any(|w| w == ["Slice", "s", "builds.slice"]));
     }
 }

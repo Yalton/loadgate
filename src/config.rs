@@ -53,6 +53,83 @@ pub struct Builds {
     pub check_seconds: f64,
     /// Build signatures besides the compiled-in list in seeds.toml.
     pub signatures: Vec<String>,
+    /// The slice watcher moves build processes it finds running in an agent
+    /// slice, outside the builds slice, into it.
+    pub move_running: bool,
+    /// Build processes the watcher moves, with everything under them: a
+    /// program name (`cargo`), or a name and one argument that must appear
+    /// (`dotnet build`, `java org.gradle.launcher.daemon.bootstrap.GradleDaemon`);
+    /// an argument matches whole or as the last part of a path.
+    pub processes: Vec<String>,
+    /// Programs the watcher never moves, nor anything under them: language
+    /// servers, editors, game engines, launchers and terminals.
+    pub never_move: Vec<String>,
+    /// How often the watcher looks for build processes to move.
+    pub move_every_seconds: f64,
+}
+
+/// Build processes moved by default, see `Builds::processes`.
+pub const DEFAULT_PROCESSES: &[&str] = &[
+    "cargo",
+    "rustc",
+    "cc",
+    "c++",
+    "gcc",
+    "g++",
+    "clang",
+    "clang++",
+    "ld",
+    "ld.bfd",
+    "ld.gold",
+    "ld.lld",
+    "ld.mold",
+    "lld",
+    "mold",
+    "dotnet build",
+    "dotnet test",
+    "dotnet publish",
+    "dotnet msbuild",
+    "dotnet MSBuild.dll",
+    "dotnet VBCSCompiler.dll",
+    "dotnet csc.dll",
+    "VBCSCompiler",
+    "msbuild",
+    "java org.gradle.launcher.daemon.bootstrap.GradleDaemon",
+    "java org.gradle.wrapper.GradleWrapperMain",
+    "java org.jetbrains.kotlin.daemon.KotlinCompileDaemon",
+    "gradle",
+    "mvn",
+    "make",
+    "ninja",
+    "cmake",
+];
+
+/// Programs never moved by default, see `Builds::never_move`.
+pub const DEFAULT_NEVER_MOVE: &[&str] = &[
+    "rust-analyzer",
+    "OmniSharp",
+    "omnisharp",
+    "csharp-ls",
+    "Microsoft.CodeAnalysis.LanguageServer",
+    "clangd",
+    "code",
+    "codium",
+    "zed",
+    "godot",
+    "Godot",
+    "steam",
+    "gnome-terminal-server",
+    "ptyxis",
+    "ptyxis-agent",
+    "kitty",
+    "alacritty",
+    "wezterm-gui",
+    "konsole",
+    "foot",
+];
+
+fn words(list: &[&str]) -> Vec<String> {
+    list.iter().map(|word| word.to_string()).collect()
 }
 
 impl Builds {
@@ -73,6 +150,10 @@ impl Default for Builds {
             wait_seconds: 60.0,
             check_seconds: 5.0,
             signatures: Vec::new(),
+            move_running: true,
+            processes: words(DEFAULT_PROCESSES),
+            never_move: words(DEFAULT_NEVER_MOVE),
+            move_every_seconds: 0.5,
         }
     }
 }
@@ -94,6 +175,10 @@ struct RawBuilds {
     wait_seconds: Option<f64>,
     check_seconds: Option<f64>,
     signatures: Option<Vec<String>>,
+    move_running: Option<bool>,
+    processes: Option<Vec<String>>,
+    never_move: Option<Vec<String>>,
+    move_every_seconds: Option<f64>,
 }
 
 impl RawBuilds {
@@ -136,6 +221,14 @@ impl RawBuilds {
             wait_seconds: at_least("wait_seconds", self.wait_seconds.unwrap_or(defaults.wait_seconds), 0.0)?,
             check_seconds: at_least("check_seconds", self.check_seconds.unwrap_or(defaults.check_seconds), 0.1)?,
             signatures: self.signatures.unwrap_or_default(),
+            move_running: self.move_running.unwrap_or(defaults.move_running),
+            processes: self.processes.unwrap_or(defaults.processes),
+            never_move: self.never_move.unwrap_or(defaults.never_move),
+            move_every_seconds: at_least(
+                "move_every_seconds",
+                self.move_every_seconds.unwrap_or(defaults.move_every_seconds),
+                0.1,
+            )?,
         })
     }
 }
@@ -515,6 +608,10 @@ min_cores = 0.5
         assert_eq!(config.builds.pressure_limit, 10.0);
         assert_eq!(config.builds.wait_seconds, 60.0);
         assert_eq!(config.builds.check_seconds, 5.0);
+        assert!(config.builds.move_running);
+        assert_eq!(config.builds.move_every_seconds, 0.5);
+        assert!(config.builds.processes.iter().any(|p| p == "cargo"));
+        assert!(config.builds.never_move.iter().any(|p| p == "rust-analyzer"));
         assert_eq!(config.agent_slices.builds_slice, None);
     }
 
@@ -536,6 +633,7 @@ min_cores = 0.5
             "[builds]\nmemory_max_gb = -1\n",
             "[builds]\nstart_free_gb = 4\nrefuse_free_gb = 8\n",
             "[builds]\ncheck_seconds = 0\n",
+            "[builds]\nmove_every_seconds = 0.01\n",
             "[builds]\nslice = \"a-b.slice\"\n",
             "[builds]\nslice = \"builds\"\n",
             "[builds]\nmemory_maximum = 3\n",
