@@ -4,6 +4,7 @@
 
 use std::io::Read;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -19,13 +20,14 @@ pub struct Answer {
     pub stdout: String,
 }
 
-/// Run `command` with `/bin/sh -c`, without input and with its error output
+/// Run `command` with `/bin/sh -c` in `dir` (None: where this process is), without input and with its error output
 /// dropped. Err says why there is no answer: it could not start, or it was
 /// still running after `limit` and was killed with everything it started.
-pub fn run(command: &str, limit: Duration) -> Result<Answer, String> {
+pub fn run(command: &str, dir: Option<&Path>, limit: Duration) -> Result<Answer, String> {
     let mut child = Command::new("/bin/sh")
         .arg("-c")
         .arg(command)
+        .current_dir(dir.unwrap_or(Path::new(".")))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -77,22 +79,22 @@ mod tests {
 
     #[test]
     fn output_and_exit_status_come_back() {
-        let answer = run("echo t 42; echo hidden >&2; exit 3", LONG).unwrap();
+        let answer = run("echo t 42; echo hidden >&2; exit 3", None, LONG).unwrap();
         assert_eq!(answer, Answer { code: Some(3), stdout: "t 42\n".into() });
-        assert_eq!(run("kill -9 $$", LONG).unwrap().code, None);
+        assert_eq!(run("kill -9 $$", None, LONG).unwrap().code, None);
     }
 
     #[test]
     fn a_hung_command_is_killed_with_its_children() {
         let started = Instant::now();
-        let error = run("sleep 30 & sleep 30", Duration::from_millis(200)).unwrap_err();
+        let error = run("sleep 30 & sleep 30", None, Duration::from_millis(200)).unwrap_err();
         assert!(error.contains("no answer"), "{error}");
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
     fn much_output_does_not_block_the_command() {
-        let answer = run("head -c 1000000 /dev/zero", LONG).unwrap();
+        let answer = run("head -c 1000000 /dev/zero", None, LONG).unwrap();
         assert_eq!(answer.code, Some(0));
         assert_eq!(answer.stdout.len() as u64, MAX_OUTPUT);
     }

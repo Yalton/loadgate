@@ -146,6 +146,21 @@ fn pass_through(invocation: &str) -> u8 {
     127
 }
 
+/// What one command cost, for an observer.
+#[derive(Debug, Clone, Copy)]
+pub struct Cost {
+    /// Start time, seconds since the epoch.
+    pub t: f64,
+    pub wall: f64,
+    /// CPU seconds, user and system.
+    pub cpu: f64,
+    pub status: i32,
+}
+
+/// Told of every measured command as it starts, with its directory; what it
+/// returns is called with the cost when the command has ended.
+pub type Observer = fn(&str, Option<std::path::PathBuf>) -> Box<dyn FnOnce(Cost)>;
+
 struct Measured<'a> {
     command: &'a str,
     cwd: Option<std::path::PathBuf>,
@@ -187,7 +202,7 @@ fn record(measured: &Measured) -> Option<()> {
 }
 
 /// `loadgate shell INVOCATION`. Returns the exit code for this process.
-pub fn shell(invocation: &str) -> u8 {
+pub fn shell(invocation: &str, observer: Observer) -> u8 {
     let command = match tool_command(invocation) {
         Some(command) => command,
         None => return pass_through(invocation),
@@ -196,7 +211,7 @@ pub fn shell(invocation: &str) -> u8 {
         .filter(|shell| !shell.is_empty())
         .unwrap_or_else(|| "/bin/sh".into());
     let session = std::env::var("CLAUDE_CODE_SESSION_ID").ok();
-    measure(&shell, invocation, &command, session)
+    measure(&shell, invocation, &command, session, observer)
 }
 
 const METERED_USAGE: &str = "\
@@ -211,7 +226,7 @@ commands into this form.
 ";
 
 /// `loadgate metered [--session ID] [--shell PATH] COMMAND`.
-pub fn metered(args: &[String]) -> u8 {
+pub fn metered(args: &[String], observer: Observer) -> u8 {
     let mut session = None;
     let mut shell: Option<std::ffi::OsString> = None;
     let mut rest = args.iter();
@@ -241,7 +256,7 @@ pub fn metered(args: &[String]) -> u8 {
     let shell = shell
         .or_else(|| std::env::var_os("SHELL").filter(|shell| !shell.is_empty()))
         .unwrap_or_else(|| "/bin/sh".into());
-    measure(&shell, &command, &command, session)
+    measure(&shell, &command, &command, session, observer)
 }
 
 /// The builds-slice plan for `command`, run in the current directory's
@@ -275,7 +290,13 @@ fn start(
 
 /// Run `SHELL -c script`, record it as `command`, return the exit code. A
 /// build may first wait for memory, or be refused with `builds::REFUSED`.
-fn measure(shell: &std::ffi::OsStr, script: &str, command: &str, session: Option<String>) -> u8 {
+fn measure(
+    shell: &std::ffi::OsStr,
+    script: &str,
+    command: &str,
+    session: Option<String>,
+    observer: Observer,
+) -> u8 {
     let build = build_plan(command);
     if let Some(build) = &build {
         if let Err(code) = build.wait_for_memory(command) {
@@ -283,6 +304,7 @@ fn measure(shell: &std::ffi::OsStr, script: &str, command: &str, session: Option
         }
     }
     let cwd = std::env::current_dir().ok();
+    let ended_observer = observer(command, cwd.clone());
     let start_time = ledger::now();
     let clock = std::time::Instant::now();
     let (user_before, sys_before, _) = children_usage();
@@ -322,8 +344,10 @@ fn measure(shell: &std::ffi::OsStr, script: &str, command: &str, session: Option
         max_rss: Some(max_rss).filter(|&bytes| bytes > 0),
         memory_peak,
     };
+    let cost = Cost { t: start_time, wall, cpu: measured.user + measured.sys, status: code };
     // Bookkeeping must not change the command's result, even if it panics.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| record(&measured)));
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ended_observer(cost)));
     code as u8
 }
 

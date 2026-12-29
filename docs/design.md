@@ -790,6 +790,46 @@ The `[builds]` table switches it on (`memory_max_gb` set). Then:
 Not covered: build processes outside the agent slices (an editor or
 terminal the owner started) stay where they are.
 
+## Offload
+
+A heavy test or lint run does not have to use this machine when a free host
+could run it from a copy of the working tree. The `[offload]` table says how
+to find one; loadgate itself knows nothing about the pool behind it.
+
+This is record-only so far: `mode = "record"` writes down what would have
+been sent and runs every command here as before. It is off by default.
+
+A command is looked at when one of its parts is on the `commands` list and
+the working tree holds the `marker` file, which means the repository is set
+up for offloading. Each such part would be sent only when all of this holds:
+
+- It can be started from its words alone: no variables, globs, piped or
+  redirected input, and no shell environment changed before it. A leading
+  `cd`, `timeout`, `nice`, `flock` and the like stay here, around it.
+- None of its words is on the `never_words` list: options that write files
+  wanted here or change sources, tests that need this machine's hardware.
+- It uses no absolute path, no path out of the working tree, and no file
+  that git ignores. Variables named in `local_variables` (a target
+  directory, a job count) are left out rather than holding it here, and a
+  program from `program_directories` counts by its name.
+- It is expected to take `min_cpu_seconds`: the median of its kept runs, or
+  the seed and repository lists while there are fewer than three.
+- No untracked file, other than ignored ones, has a name that looks like a
+  secret (`secret_files`): a copy of the tree would take it along.
+- `extra_command` exits 0. Its answer is used again for
+  `extra_cache_seconds`, by all sessions.
+- `free_command` exits 0 and prints the host as its last word.
+
+`LOADGATE=local` always keeps a command here. The look happens beside the
+running command and never delays it. Decisions go to `offload.log` in the
+state directory with what the command really cost.
+
+`loadgate offload [report]` lists what would have been sent, marks the picks
+that turned out to be light, and counts why the others stayed. `loadgate
+offload replay` makes the same decisions again from `runs.log` with today's
+settings and the ledger as it was at each moment, without asking for hosts;
+use it to see what a changed setting would do.
+
 ## Configuration
 
 `~/.config/loadgate/config.toml`:
@@ -837,6 +877,20 @@ move_running   = true            # the watcher moves build processes from agent 
 move_every_seconds = 0.5         # how often it looks
 processes      = ["cargo", "rustc", "dotnet build", "dotnet MSBuild.dll", "..."]  # default: config.rs DEFAULT_PROCESSES
 never_move     = ["rust-analyzer", "godot", "steam", "..."]                       # default: config.rs DEFAULT_NEVER_MOVE
+
+[offload]                        # see "Offload"
+mode           = "off"           # or "record"
+# marker         = "pool.toml"   # a repository with this file is set up; needed
+# free_command   = "..."         # exits 0 and prints a free host as its last word; needed
+# extra_command  = "..."         # must exit 0 as well
+extra_cache_seconds = 10
+command_seconds = 10             # longest either command may take
+min_cpu_seconds = 120
+commands       = ["cargo test", "cargo fmt --check", "pytest", "..."]     # these lists: defaults in config.rs
+never_words    = ["--fix", "--ignored", "gpu", "..."]
+secret_files   = [".env", "*.pem", "*secret*", "..."]
+local_variables = ["PATH", "CARGO_TARGET_DIR", "..."]
+program_directories = ["/usr/bin", "~/.cargo/bin", "..."]
 ```
 
 Hook registration in `~/.claude/settings.json` (user level, so it applies

@@ -16,6 +16,7 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 mod report;
+pub(crate) use report::{parse_duration, read_logs};
 
 pub const KEPT_RUNS: usize = 8;
 pub const FORGET_AFTER_SECONDS: f64 = 30.0 * 24.0 * 3600.0;
@@ -165,7 +166,7 @@ impl Ledger {
             .find(|entry| entry.root.as_deref() == root && entry.signature == signature)
     }
 
-    fn add(&mut self, record: &Record) {
+    pub(crate) fn add(&mut self, record: &Record) {
         self.last_run = self.last_run.max(record.t);
         let signature = match &record.target {
             Some(signature) => signature,
@@ -428,7 +429,7 @@ pub fn forget(dir: &Path, signature: &str) -> std::io::Result<usize> {
 // ---------------------------------------------------------------------------
 
 /// Local time as `YYYY-MM-DD HH:MM`.
-fn local_time(epoch: f64) -> String {
+pub(crate) fn local_time(epoch: f64) -> String {
     let seconds = epoch as libc::time_t;
     // SAFETY: localtime_r writes into the zeroed struct it is given.
     let tm = unsafe {

@@ -9,6 +9,7 @@ mod hook;
 mod install;
 mod ledger;
 mod meter;
+mod offload;
 mod probe;
 mod seed;
 mod signature;
@@ -43,6 +44,10 @@ Commands:
   reserve --cores N [--minutes M] [--json] -- CMD
                         Run CMD with exactly N cores of the shared agent-slice
                         limit for up to M minutes (timed runs, benchmarks)
+  offload [report|replay] [--since 24h] [--json]
+                        List the check commands that would have run on a free
+                        host ([offload] table): as logged while they ran, or
+                        worked out again from runs.log
   install               Print the hook settings to add to Claude Code
   install-backstop [--cpu-weight N] [--allowed-cpus LIST] [--force]
                         Write the agents.slice unit and print the session wrapper
@@ -68,6 +73,7 @@ enum Command {
     Ledger,
     Capped,
     Reserve,
+    Offload,
     Install,
     InstallBackstop,
     Slices,
@@ -93,6 +99,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
         "metered" => Ok(Command::Metered),
         "capped" => Ok(Command::Capped),
         "reserve" => Ok(Command::Reserve),
+        "offload" => Ok(Command::Offload),
         "install" => Ok(Command::Install),
         "install-backstop" => Ok(Command::InstallBackstop),
         "slices" => Ok(Command::Slices),
@@ -116,7 +123,7 @@ fn started_as_shell_wrapper() -> bool {
 fn shell_wrapper(arguments: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
     let invocation: Vec<String> = arguments.map(|argument| argument.to_string_lossy().into_owned()).collect();
     match invocation.as_slice() {
-        [single] => ExitCode::from(meter::shell(single)),
+        [single] => ExitCode::from(meter::shell(single, offload::observe)),
         _ => {
             eprintln!("loadgate shell: expected exactly one argument, the shell invocation");
             ExitCode::from(2)
@@ -139,7 +146,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Command::Shell) => shell_wrapper(std::env::args_os().skip(2)),
-        Ok(Command::Metered) => ExitCode::from(meter::metered(&args[1..])),
+        Ok(Command::Metered) => ExitCode::from(meter::metered(&args[1..], offload::observe)),
         // The hooks fail open and stay silent: they print nothing and exit
         // 0 whatever happens, so a registered hook can never block work.
         Ok(Command::HookPre) => {
@@ -164,6 +171,7 @@ fn main() -> ExitCode {
             }
         },
         Ok(Command::Reserve) => ExitCode::from(slices::reserve::command(&args[1..])),
+        Ok(Command::Offload) => ExitCode::from(offload::log::command(&args[1..])),
         Ok(Command::Install) => ExitCode::from(install::command(&args[1..])),
         Ok(Command::Slices) => ExitCode::from(slices::command(&args[1..])),
         Ok(Command::ScopeStarted) => ExitCode::from(slices::builds::scope_started(&args[1..])),
@@ -222,7 +230,7 @@ mod tests {
 
     #[test]
     fn help_lists_every_subcommand() {
-        for name in ["hook pre", "hook post", "ledger", "capped", "reserve", "install", "install-backstop", "slices"] {
+        for name in ["hook pre", "hook post", "ledger", "capped", "reserve", "offload", "install", "install-backstop", "slices"] {
             assert!(HELP.contains(name), "help is missing '{name}'");
         }
     }

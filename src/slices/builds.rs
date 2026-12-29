@@ -173,7 +173,7 @@ pub enum Kind {
 }
 
 /// True when `signature` is `listed` or a longer signature starting with it.
-fn listed_as(signature: &str, listed: &str) -> bool {
+pub(crate) fn listed_as(signature: &str, listed: &str) -> bool {
     signature == listed || signature.strip_prefix(listed).is_some_and(|rest| rest.starts_with(' '))
 }
 

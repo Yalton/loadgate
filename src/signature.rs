@@ -8,6 +8,13 @@
 
 use std::path::{Path, PathBuf};
 
+mod place;
+mod tokens;
+
+use place::{place, Surroundings};
+pub use place::Place;
+use tokens::{tokenize, Token, Word};
+
 /// Why a segment is never denied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exempt {
@@ -26,6 +33,9 @@ pub enum Exempt {
 pub struct Segment {
     pub signature: String,
     pub exempt: Option<Exempt>,
+    /// Where and as what this segment could be started by another program,
+    /// or why it cannot.
+    pub place: Result<Place, &'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,292 +148,18 @@ const MAX_UNPARSED_LENGTH: usize = 200;
 
 pub fn analyze(command: &str, options: &Options) -> Analysis {
     match tokenize(command) {
-        Some(tokens) => analyze_tokens(&tokens, options).unwrap_or_else(|| unparsed(command, options)),
+        Some(tokens) => analyze_tokens(command, &tokens, options).unwrap_or_else(|| unparsed(command, options)),
         None => unparsed(command, options),
     }
-}
-
-// ---------------------------------------------------------------------------
-// Tokeniser
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq)]
-enum Token {
-    Word(Word),
-    Separator,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct Word {
-    /// The word with quotes removed.
-    text: String,
-    /// False when any part was quoted or came from an expansion.
-    plain: bool,
-}
-
-/// Split a command into words and separators (`&&`, `||`, `;`, `|`, `&`,
-/// newline). Redirections and heredoc bodies are dropped. None means the
-/// text uses something this tokeniser does not handle.
-#[allow(unused_assignments)] // the end_word! macro resets state its last use does not read
-fn tokenize(command: &str) -> Option<Vec<Token>> {
-    let chars: Vec<char> = command.chars().collect();
-    let mut tokens = Vec::new();
-    let mut text = String::new();
-    let mut in_word = false;
-    let mut plain = true;
-    let mut skip_next_word = false;
-    let mut heredoc_next = None::<bool>; // Some(strip_tabs) while the delimiter word is awaited
-    let mut heredocs: Vec<(String, bool)> = Vec::new();
-    let mut i = 0;
-
-    macro_rules! end_word {
-        () => {
-            if in_word {
-                if let Some(strip_tabs) = heredoc_next.take() {
-                    heredocs.push((text.clone(), strip_tabs));
-                } else if skip_next_word {
-                    skip_next_word = false;
-                } else {
-                    tokens.push(Token::Word(Word { text: text.clone(), plain }));
-                }
-                text.clear();
-                in_word = false;
-                plain = true;
-            }
-        };
-    }
-
-    while i < chars.len() {
-        let c = chars[i];
-        let next = chars.get(i + 1).copied();
-        match c {
-            '\\' => match next {
-                Some('\n') => i += 2,
-                Some(escaped) => {
-                    text.push(escaped);
-                    in_word = true;
-                    plain = false;
-                    i += 2;
-                }
-                None => return None,
-            },
-            '\'' => {
-                let close = (i + 1..chars.len()).find(|&j| chars[j] == '\'')?;
-                text.extend(&chars[i + 1..close]);
-                in_word = true;
-                plain = false;
-                i = close + 1;
-            }
-            '"' => {
-                let close = skip_double_quote(&chars, i)?;
-                text.extend(&chars[i + 1..close]);
-                in_word = true;
-                plain = false;
-                i = close + 1;
-            }
-            '`' => {
-                let close = (i + 1..chars.len()).find(|&j| chars[j] == '`' && chars[j - 1] != '\\')?;
-                text.extend(&chars[i..=close]);
-                in_word = true;
-                plain = false;
-                i = close + 1;
-            }
-            '$' if next == Some('(') || next == Some('{') => {
-                let close = skip_group(&chars, i + 1)?;
-                text.extend(&chars[i..=close]);
-                in_word = true;
-                plain = false;
-                i = close + 1;
-            }
-            '$' => {
-                text.push(c);
-                in_word = true;
-                plain = false;
-                i += 1;
-            }
-            ' ' | '\t' => {
-                end_word!();
-                i += 1;
-            }
-            '\n' => {
-                end_word!();
-                if heredoc_next.is_some() {
-                    return None;
-                }
-                i += 1;
-                for (delimiter, strip_tabs) in heredocs.drain(..) {
-                    i = skip_heredoc_body(&chars, i, &delimiter, strip_tabs)?;
-                }
-                tokens.push(Token::Separator);
-            }
-            '#' if !in_word => {
-                while i < chars.len() && chars[i] != '\n' {
-                    i += 1;
-                }
-            }
-            ';' => {
-                if next == Some(';') {
-                    return None; // case statement
-                }
-                end_word!();
-                tokens.push(Token::Separator);
-                i += 1;
-            }
-            '|' => {
-                end_word!();
-                tokens.push(Token::Separator);
-                i += if next == Some('|') || next == Some('&') { 2 } else { 1 };
-            }
-            '&' => {
-                if next == Some('>') {
-                    // `&>file` and `&>>file`
-                    end_word!();
-                    i += 2;
-                    if chars.get(i) == Some(&'>') {
-                        i += 1;
-                    }
-                    skip_next_word = true;
-                } else {
-                    end_word!();
-                    tokens.push(Token::Separator);
-                    i += if next == Some('&') { 2 } else { 1 };
-                }
-            }
-            '>' | '<' => {
-                if next == Some('(') {
-                    return None; // process substitution
-                }
-                // A number directly before the operator is a file descriptor.
-                if in_word && plain && text.chars().all(|d| d.is_ascii_digit()) {
-                    text.clear();
-                    in_word = false;
-                }
-                end_word!();
-                i += 1;
-                if c == '<' && chars.get(i) == Some(&'<') {
-                    i += 1;
-                    if chars.get(i) == Some(&'<') {
-                        i += 1; // here-string: the next word is its text
-                        skip_next_word = true;
-                    } else {
-                        let strip_tabs = chars.get(i) == Some(&'-');
-                        if strip_tabs {
-                            i += 1;
-                        }
-                        heredoc_next = Some(strip_tabs);
-                    }
-                } else {
-                    if matches!(chars.get(i), Some('>') | Some('|')) {
-                        i += 1;
-                    }
-                    if chars.get(i) == Some(&'&') {
-                        i += 1;
-                    }
-                    skip_next_word = true;
-                }
-            }
-            // `(cd sub && cargo test)`: a subshell groups ordinary commands.
-            // Glued to a word it is a function definition, an array or a
-            // glob qualifier, which this tokeniser does not follow.
-            '(' if !in_word => {
-                if next == Some('(') {
-                    return None; // arithmetic: `((i++))`, `for ((...))`
-                }
-                tokens.push(Token::Separator);
-                i += 1;
-            }
-            '(' => return None,
-            ')' => {
-                end_word!();
-                tokens.push(Token::Separator);
-                i += 1;
-            }
-            _ => {
-                text.push(c);
-                in_word = true;
-                i += 1;
-            }
-        }
-    }
-    end_word!();
-    if heredoc_next.is_some() || !heredocs.is_empty() {
-        return None; // a heredoc with no body
-    }
-    Some(tokens)
-}
-
-/// Index of the `"` that closes the one at `open`.
-fn skip_double_quote(chars: &[char], open: usize) -> Option<usize> {
-    let mut i = open + 1;
-    while i < chars.len() {
-        match chars[i] {
-            '\\' => i += 2,
-            '"' => return Some(i),
-            '$' if matches!(chars.get(i + 1), Some('(') | Some('{')) => i = skip_group(chars, i + 1)? + 1,
-            '`' => i = (i + 1..chars.len()).find(|&j| chars[j] == '`')? + 1,
-            _ => i += 1,
-        }
-    }
-    None
-}
-
-/// Index of the bracket that closes the `(` or `{` at `open`, skipping
-/// quoted text and nested groups.
-fn skip_group(chars: &[char], open: usize) -> Option<usize> {
-    let (opening, closing) = if chars[open] == '(' { ('(', ')') } else { ('{', '}') };
-    let mut depth = 0usize;
-    let mut i = open;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '\\' {
-            i += 2;
-            continue;
-        }
-        if c == '\'' {
-            i = (i + 1..chars.len()).find(|&j| chars[j] == '\'')? + 1;
-            continue;
-        }
-        if c == '"' {
-            i = skip_double_quote(chars, i)? + 1;
-            continue;
-        }
-        if c == opening {
-            depth += 1;
-        } else if c == closing {
-            depth -= 1;
-            if depth == 0 {
-                return Some(i);
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Index just past the heredoc body that starts at `start`.
-fn skip_heredoc_body(chars: &[char], start: usize, delimiter: &str, strip_tabs: bool) -> Option<usize> {
-    let mut line_start = start;
-    while line_start < chars.len() {
-        let line_end = (line_start..chars.len())
-            .find(|&j| chars[j] == '\n')
-            .unwrap_or(chars.len());
-        let line: String = chars[line_start..line_end].iter().collect();
-        let candidate = if strip_tabs { line.trim_start_matches('\t') } else { line.as_str() };
-        let after = (line_end + 1).min(chars.len());
-        if candidate == delimiter {
-            return Some(after);
-        }
-        line_start = line_end + 1;
-    }
-    None
 }
 
 // ---------------------------------------------------------------------------
 // Segments
 // ---------------------------------------------------------------------------
 
-fn analyze_tokens(tokens: &[Token], options: &Options) -> Option<Analysis> {
+fn analyze_tokens(command: &str, tokens: &[Token], options: &Options) -> Option<Analysis> {
     let mut segments = Vec::new();
+    let mut surroundings = Surroundings::default();
     for words in tokens.split(|token| *token == Token::Separator) {
         let words: Vec<&Word> = words
             .iter()
@@ -433,9 +169,12 @@ fn analyze_tokens(tokens: &[Token], options: &Options) -> Option<Analysis> {
             })
             .collect();
         match analyze_segment(&words, options) {
-            SegmentResult::Trivial => {}
+            SegmentResult::Trivial => surroundings.pass(&words),
             SegmentResult::Unsure => return None,
-            SegmentResult::Segment(segment) => segments.push(segment),
+            SegmentResult::Segment(mut segment) => {
+                segment.place = place(command, &words, &surroundings);
+                segments.push(segment);
+            }
         }
     }
     let mut parts: Vec<&str> = Vec::new();
@@ -523,6 +262,15 @@ fn drop_wrapper(words: &mut &[&Word]) -> bool {
                 break;
             }
         },
+        // `flock LOCK command`; the forms `flock LOCK -c TEXT` and `flock 9`
+        // start no program that is named here.
+        "flock" => {
+            drop_options(&mut rest, &["-w", "-E", "--wait", "--timeout", "--conflict-exit-code"]);
+            if rest.len() < 2 || rest[1].text.starts_with('-') {
+                return false;
+            }
+            rest = &rest[1..]; // the lock file
+        }
         "stdbuf" => drop_options(&mut rest, &["-i", "-o", "-e"]),
         "nohup" | "command" | "exec" | "setsid" => drop_options(&mut rest, &[]),
         "taskset" => {
@@ -717,7 +465,7 @@ fn analyze_segment(all_words: &[&Word], options: &Options) -> SegmentResult {
     } else {
         exemption(words, options)
     };
-    SegmentResult::Segment(Segment { signature, exempt })
+    SegmentResult::Segment(Segment { signature, exempt, place: Err("not placed") })
 }
 
 /// The whole command as one signature, for text that could not be parsed.
@@ -732,13 +480,13 @@ fn unparsed(command: &str, options: &Options) -> Analysis {
     } else {
         let words: Vec<Word> = collapsed
             .split(' ')
-            .map(|text| Word { text: text.to_string(), plain: true })
+            .map(|text| Word { text: text.to_string(), plain: true, literal: false, start: 0, reads: false, grouped: false })
             .collect();
         let references: Vec<&Word> = words.iter().collect();
         exemption(&references, options)
     };
     Analysis {
-        segments: vec![Segment { signature: signature.clone(), exempt }],
+        segments: vec![Segment { signature: signature.clone(), exempt, place: Err("the command could not be parsed") }],
         whole: signature,
         parsed: false,
         simple: false,
@@ -749,9 +497,6 @@ fn unparsed(command: &str, options: &Options) -> Analysis {
 // Repository root
 // ---------------------------------------------------------------------------
 
-/// The top level of the MAIN worktree of the repository containing `dir`,
-/// so every linked worktree of a repository shares one ledger entry. Read
-/// from the filesystem; git is not run.
 /// `core.worktree` from a git directory's config, made absolute.
 fn core_worktree(git_dir: &Path) -> Option<PathBuf> {
     let config = std::fs::read_to_string(git_dir.join("config")).ok()?;
@@ -772,6 +517,9 @@ fn core_worktree(git_dir: &Path) -> Option<PathBuf> {
     None
 }
 
+/// The top level of the MAIN worktree of the repository containing `dir`,
+/// so every linked worktree of a repository shares one ledger entry. Read
+/// from the filesystem; git is not run.
 pub fn repository_root(dir: &Path) -> Option<PathBuf> {
     for ancestor in dir.ancestors() {
         let dot_git = ancestor.join(".git");
@@ -813,7 +561,7 @@ fn absolute(base: &Path, path: &str) -> PathBuf {
 }
 
 /// Resolve `.` and `..` without touching the filesystem.
-fn clean(path: &Path) -> PathBuf {
+pub fn clean(path: &Path) -> PathBuf {
     let mut result = PathBuf::new();
     for component in path.components() {
         match component {
@@ -1244,6 +992,15 @@ mod tests {
         for (signature, count) in ranked.iter().take(60) {
             println!("{count:6}  {signature}");
         }
+    }
+
+    #[test]
+    fn signature_looks_through_flock() {
+        let signature = |command: &str| analyze(command, &Options::default()).segments[0].signature.clone();
+        assert_eq!(signature("flock -w 60 /tmp/build.lock cargo test -p a"), "cargo test");
+        assert_eq!(signature("timeout 600 flock build.lock nice cargo test"), "cargo test");
+        assert_eq!(signature("flock build.lock -c 'cargo test'"), "flock");
+        assert_eq!(signature("flock 9"), "flock");
     }
 
     #[test]

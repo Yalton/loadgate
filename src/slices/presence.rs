@@ -124,7 +124,7 @@ impl Monitor {
             };
             let limit = Duration::from_secs_f64(away.command_seconds);
             let clear = clear_at.is_some_and(|at| at.elapsed() < IN_USE_EVERY);
-            let (reading, pause) = look(&away, clear, &|command| probe::run(command, limit));
+            let (reading, pause) = look(&away, clear, &|command| probe::run(command, None, limit));
             clear_at = match (&reading, clear) {
                 (Reading::Present(_), _) => None,
                 (Reading::Away, true) => clear_at,
