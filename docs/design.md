@@ -670,9 +670,62 @@ The `[builds]` table switches it on (`memory_max_gb` set). Then:
   host and builds run as before. On Linux without a systemd user manager
   only the free-memory check applies.
 
-Not covered: build servers started before the builds slice was switched on, or by a program
-that does not go through the meter (an editor's language server), stay
-where they are.
+- **Builds the meter does not see.** Most game-project builds start
+  inside a script (`chk.sh`, then `flock`, `bash -c`, `cargo`), so the
+  command the meter sees names only the script. Build servers are started
+  before the slice existed or by programs outside the meter. For these,
+  the slice watcher runs a mover on a thread of its own every
+  `move_every_seconds` (0.5 s). It lists the processes in the agent slices
+  (the `[agent_slices]` patterns, not reserved-run slices) from their
+  `cgroup.procs`. A process is a build process when its kernel name
+  (`comm`, the executable or script name cut to 15 bytes) and, for entries
+  with a second word, one of its arguments match `builds.processes`
+  (`cargo`, `rustc`, compilers and linkers, `dotnet build`,
+  `dotnet MSBuild.dll`, `dotnet VBCSCompiler.dll`, `java ...GradleDaemon`,
+  and so on). The mover moves every process in an agent slice that is a
+  build process or runs under one. The processes above the topmost build
+  process (the agent, its shell, the script, `flock`) stay where they are.
+  A process with a `builds.never_move` program at or above it is never
+  moved: language servers (`rust-analyzer`, so its `cargo check` stays
+  with it), editors, Godot, Steam and terminals. Programs outside the agent
+  slices are never looked at; the owner's own programs run in `app.slice`
+  and `session.slice`. Each group moves into a new scope
+  `loadgate-moved-<pid>-<time>.scope` in the builds slice through systemd's
+  `StartTransientUnit` with a `PIDs` property, so systemd makes the move
+  and owns the scope. A group refused because a process ended meanwhile is
+  tried again with the live ones. `loadgate slices status` lists the groups
+  it would move now. A process's name and parent are read from
+  `/proc/PID/stat` every round while it is under 5 s old, since a new
+  process usually execs its program a moment after it starts, and every
+  5 s after that. A process that execs into a build later is caught within
+  5 s; exec has freed what it used before. On the workstation, with about
+  550 processes in the agent slices, the mover costs about 16 ms of CPU per
+  second (32 ms when every process is read every round).
+- **What a move does not catch.** cgroup v2 does not move memory with a
+  process: pages a process used before its move stay charged to the group
+  it came from until they are freed. So the builds slice's limit misses
+  what a build used before the mover reached it. A cargo build is caught
+  well: cargo itself is small, and the compilers and linkers it starts
+  after the move are born in the builds slice. A process caught while
+  growing leaves up to one round of its growth behind. On a test VM, a
+  process growing at about 1 GB/s left 28 to 604 MB behind (10 runs). A
+  build server that is already large when moved (a VBCSCompiler or
+  Gradle daemon running for hours) leaves all its memory behind, and only
+  what it grows afterwards counts. A build the mover stops at the limit is
+  stopped like any scope in the slice, but nobody waits for it, so no
+  message is printed: the agent sees the build's processes end (SIGTERM).
+- **Why not catch builds at exec.** Putting `cargo`, `dotnet` and the
+  like first on `PATH` would catch builds inside scripts before they use
+  any memory. But Claude Code sources its shell snapshot before each
+  command, which sets `PATH` again. That would mean rewriting the command
+  text, and it would still miss absolute paths, `./gradlew` and build
+  servers that are already running. The kernel's exec notifications
+  (proc connector, fanotify) need privileges a user service does not have.
+  The mover covers all of these at the cost of what one round of growth
+  leaves behind.
+
+Not covered: build processes outside the agent slices (an editor or
+terminal the owner started) stay where they are.
 
 ## Configuration
 
@@ -709,6 +762,10 @@ pressure_limit = 10              # wait while memory pressure (some avg10, %) is
 wait_seconds   = 60              # longest wait before starting or refusing
 check_seconds  = 5
 signatures     = []              # build signatures besides the compiled-in list
+move_running   = true            # the watcher moves build processes from agent slices
+move_every_seconds = 0.5         # how often it looks
+processes      = ["cargo", "rustc", "dotnet build", "dotnet MSBuild.dll", "..."]  # default: config.rs DEFAULT_PROCESSES
+never_move     = ["rust-analyzer", "godot", "steam", "..."]                       # default: config.rs DEFAULT_NEVER_MOVE
 ```
 
 Hook registration in `~/.claude/settings.json` (user level, so it applies

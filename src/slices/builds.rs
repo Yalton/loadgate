@@ -100,6 +100,51 @@ pub fn keep_slice(builds: &Builds) -> Option<String> {
     }
 }
 
+/// For the slice watcher: moves build processes running in agent slices
+/// into the builds slice, round after round, keeping what it read of /proc
+/// between rounds.
+#[derive(Default)]
+pub struct Mover {
+    #[cfg(target_os = "linux")]
+    cache: linux::StatCache,
+}
+
+impl Mover {
+    /// One round: `in_agent_slice` says which cgroups, relative to the user
+    /// manager, are agent slices. Returns a line per group, for the log.
+    pub fn sweep(&mut self, builds: &Builds, in_agent_slice: &dyn Fn(&str) -> bool) -> Vec<String> {
+        #[cfg(target_os = "linux")]
+        {
+            if builds.enabled() && builds.move_running {
+                return linux::move_builds(builds, in_agent_slice, &mut self.cache);
+            }
+            Vec::new()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (builds, in_agent_slice);
+            Vec::new()
+        }
+    }
+}
+
+/// The build process groups the mover would move now, without moving
+/// them; empty where builds are not moved.
+pub fn find_builds(builds: &Builds, in_agent_slice: &dyn Fn(&str) -> bool) -> Vec<Move> {
+    #[cfg(target_os = "linux")]
+    {
+        if builds.enabled() && builds.move_running {
+            return linux::find_builds(builds, in_agent_slice, &mut linux::StatCache::default());
+        }
+        Vec::new()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (builds, in_agent_slice);
+        Vec::new()
+    }
+}
+
 /// `loadgate scope-started FD -- PROGRAM ARGS...`: tell the meter that the
 /// scope exists by writing to FD, then become PROGRAM. Internal: the meter
 /// puts it between `systemd-run` and the build.
@@ -350,6 +395,105 @@ impl Build {
     }
 }
 
+/// One process as the slice watcher sees it when it looks for builds to
+/// move: the parts of /proc it needs, read lazily through `Procs`.
+pub trait Procs {
+    /// The processes to look at: those in the agent slices.
+    fn pids(&self) -> Vec<u32>;
+    fn parent(&self, pid: u32) -> Option<u32>;
+    /// The kernel's short name (`comm`): the executable or script name, cut
+    /// to 15 bytes.
+    fn name(&self, pid: u32) -> Option<String>;
+    fn args(&self, pid: u32) -> Vec<String>;
+    /// The process's cgroup path under the user manager.
+    fn cgroup(&self, pid: u32) -> Option<String>;
+}
+
+/// One group of processes to move: a build process and the processes under
+/// it that are still outside the builds slice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Move {
+    pub root: u32,
+    pub root_name: String,
+    pub pids: Vec<u32>,
+}
+
+/// The kernel keeps 15 bytes of a program name.
+fn short(name: &str) -> &str {
+    let mut end = name.len().min(15);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
+}
+
+/// Whether the process matches one `processes` entry: the program name,
+/// then, when the entry has one, an argument equal to it or a path ending
+/// in it.
+fn matches_entry(entry: &str, name: &str, args: &dyn Fn() -> Vec<String>) -> bool {
+    let mut words = entry.split_whitespace();
+    let Some(program) = words.next() else { return false };
+    if short(program) != name {
+        return false;
+    }
+    match words.next() {
+        None => true,
+        Some(wanted) => args()
+            .iter()
+            .skip(1)
+            .any(|arg| arg == wanted || arg.rsplit('/').next() == Some(wanted)),
+    }
+}
+
+/// The deepest chain the watcher follows up from a process.
+const MAX_DEPTH: usize = 64;
+
+/// What to move this round: every process in an agent slice (`in_agent_slice`
+/// says which cgroups count) that is a build process from `processes` or
+/// runs under one, and has no `never_move` program at or above it. Each
+/// group is keyed by its topmost build process. Processes already in the
+/// builds slice are left alone.
+pub fn plan_moves(procs: &dyn Procs, builds: &Builds, in_agent_slice: &dyn Fn(&str) -> bool) -> Vec<Move> {
+    let never = |name: &str| builds.never_move.iter().any(|listed| short(listed) == name);
+    let mut is_build = std::collections::HashMap::new();
+    let mut groups: std::collections::BTreeMap<u32, Move> = std::collections::BTreeMap::new();
+    let mut pids = procs.pids();
+    pids.sort_unstable();
+    pids.dedup();
+    for pid in pids {
+        let mut root = None;
+        let mut kept = false;
+        let mut current = Some(pid);
+        for _ in 0..MAX_DEPTH {
+            let Some(at) = current else { break };
+            let Some(name) = procs.name(at) else { break };
+            if never(&name) {
+                kept = true;
+                break;
+            }
+            let build = *is_build.entry(at).or_insert_with(|| {
+                builds.processes.iter().any(|entry| matches_entry(entry, &name, &|| procs.args(at)))
+            });
+            if build {
+                root = Some(at);
+            }
+            current = procs.parent(at).filter(|&parent| parent > 1 && parent != at);
+        }
+        let Some(root) = root.filter(|_| !kept) else { continue };
+        let Some(cgroup) = procs.cgroup(pid) else { continue };
+        let in_builds = cgroup.split('/').any(|part| part == builds.slice);
+        if in_builds || !in_agent_slice(&cgroup) {
+            continue;
+        }
+        groups
+            .entry(root)
+            .or_insert_with(|| Move { root, root_name: procs.name(root).unwrap_or_default(), pids: Vec::new() })
+            .pids
+            .push(pid);
+    }
+    groups.into_values().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,5 +598,76 @@ mod tests {
         let stopped = limit_message(&b, Some("vapula run --"), "cargo build");
         assert!(stopped.contains("30 GB memory limit"), "{stopped}");
         assert!(stopped.contains("vapula run -- cargo build"), "{stopped}");
+    }
+
+    struct Fake(Vec<(u32, u32, &'static str, &'static str, &'static str)>);
+
+    impl Procs for Fake {
+        fn pids(&self) -> Vec<u32> {
+            self.0.iter().map(|p| p.0).collect()
+        }
+        fn parent(&self, pid: u32) -> Option<u32> {
+            self.0.iter().find(|p| p.0 == pid).map(|p| p.1)
+        }
+        fn name(&self, pid: u32) -> Option<String> {
+            self.0.iter().find(|p| p.0 == pid).map(|p| p.2.to_string())
+        }
+        fn args(&self, pid: u32) -> Vec<String> {
+            self.0.iter().find(|p| p.0 == pid).map(|p| p.3.split(' ').map(String::from).collect()).unwrap_or_default()
+        }
+        fn cgroup(&self, pid: u32) -> Option<String> {
+            self.0.iter().find(|p| p.0 == pid).map(|p| p.4.to_string())
+        }
+    }
+
+    const AGENT: &str = "/orca_ptys_x.slice/session.scope";
+
+    fn agent(cgroup: &str) -> bool {
+        cgroup.starts_with("/orca_ptys_") || cgroup.starts_with("/agents.slice")
+    }
+
+    #[test]
+    fn a_build_started_by_a_script_moves_with_its_children_but_not_the_script() {
+        let procs = Fake(vec![
+            (10, 1, "claude", "claude", AGENT),
+            (11, 10, "zsh", "zsh -c ./chk.sh", AGENT),
+            (12, 11, "chk.sh", "bash ./chk.sh", AGENT),
+            (13, 12, "flock", "flock /tmp/l bash -c cargo", AGENT),
+            (14, 13, "bash", "bash -c cargo test", AGENT),
+            (15, 14, "cargo", "cargo test -p lithium", AGENT),
+            (16, 15, "rustc", "rustc --crate-name a", AGENT),
+            (17, 15, "lithium-1234", "target/debug/deps/lithium-1234", AGENT),
+        ]);
+        let moves = plan_moves(&procs, &builds(), &agent);
+        assert_eq!(moves, [Move { root: 15, root_name: "cargo".into(), pids: vec![15, 16, 17] }]);
+    }
+
+    #[test]
+    fn build_servers_match_by_argument_and_long_names_by_their_first_15_bytes() {
+        let procs = Fake(vec![
+            (20, 1, "dotnet", "dotnet /usr/lib/dotnet/sdk/8/Roslyn/bincore/VBCSCompiler.dll -pipename:x", AGENT),
+            (21, 1, "dotnet", "dotnet run --project Game", AGENT),
+            (22, 1, "java", "java -cp g.jar org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.5", AGENT),
+            (23, 1, "VBCSCompiler", "VBCSCompiler", AGENT),
+        ]);
+        let roots: Vec<u32> = plan_moves(&procs, &builds(), &agent).iter().map(|m| m.root).collect();
+        assert_eq!(roots, [20, 22, 23]);
+    }
+
+    #[test]
+    fn language_servers_owner_programs_and_other_slices_are_never_moved() {
+        let procs = Fake(vec![
+            (30, 1, "rust-analyzer", "rust-analyzer", AGENT),
+            (31, 30, "cargo", "cargo check --workspace", AGENT),
+            (32, 31, "rustc", "rustc", AGENT),
+            (40, 1, "godot", "godot --headless", AGENT),
+            (41, 40, "dotnet", "dotnet build Game.csproj", AGENT),
+            (50, 1, "cargo", "cargo build", "/app.slice/app-ptyxis.scope"),
+            (60, 1, "cargo", "cargo build", "/builds.slice/loadgate-build-1.scope"),
+            (61, 60, "rustc", "rustc", "/builds.slice/loadgate-build-1.scope"),
+            (62, 60, "rustc", "rustc", AGENT),
+        ]);
+        let moves = plan_moves(&procs, &builds(), &agent);
+        assert_eq!(moves, [Move { root: 60, root_name: "cargo".into(), pids: vec![62] }], "{moves:?}");
     }
 }

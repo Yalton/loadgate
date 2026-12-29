@@ -382,6 +382,18 @@ still free after that, it refuses with exit code 75:
 loadgate: build not started: memory is low (5.2 GB free, memory pressure 30.0%; a build needs at least 8 GB) after waiting 60 s. Wait and try again, or run it on the compute pool: vapula run -- cargo build
 ```
 
+Builds the meter cannot see, such as a `cargo test` started from inside a
+script or a build server that is already running, are found by the slice
+watcher. Twice a second it looks for build processes by name
+(`builds.processes`: cargo, rustc, linkers, dotnet and MSBuild builds,
+VBCSCompiler, the Gradle and Kotlin daemons, and so on) running in an agent
+slice. It moves each one, with everything under it, into the builds slice.
+It never moves the agent, its shell or the script above the build. It never
+moves anything under `builds.never_move` (language servers, editors, Godot,
+Steam, terminals), and never anything outside the agent slices. Memory a
+process used before its move stays charged to where it came from; see
+docs/design.md, "Builds slice".
+
 There is no slowdown before the limit: when all builds together reach it,
 the kernel stops the build that went over, and loadgate says so:
 
