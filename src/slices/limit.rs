@@ -190,10 +190,126 @@ pub fn plan_limit(
         .collect()
 }
 
+/// Whether `cores` can be reserved out of `limit` while `others` other
+/// slices each keep `min_cores`. The error says how much could be.
+pub fn room_for(limit: f64, min_cores: f64, cores: f64, others: usize) -> Result<(), String> {
+    let needed = others as f64 * min_cores;
+    if cores + needed <= limit + 1e-9 {
+        return Ok(());
+    }
+    let most = ((limit - needed) * 100.0).floor().max(0.0) / 100.0;
+    Err(format!(
+        "{cores} cores cannot be reserved: the other {others} agent slice{} need {min_cores} core{} each \
+         (agent_slices.min_cores) out of {limit}, so at most {most} can be reserved now",
+        if others == 1 { "" } else { "s" },
+        if min_cores == 1.0 { "" } else { "s" },
+    ))
+}
+
+/// The quota changes for one round with `cores` reserved for the slice
+/// `reserved`: the other slices share `limit - cores` as `plan_limit` does,
+/// and the reserved slice is set to exactly `cores`, after every change to
+/// the others, so the quotas never add up to more than `limit`. The
+/// reserved slice need not exist yet. Errors when the others cannot all
+/// keep `min_cores`.
+pub fn plan_reserved(
+    settings: &AgentSlices,
+    limit: f64,
+    reserved: &str,
+    cores: f64,
+    slices: &[Slice],
+    rates: &[Option<f64>],
+) -> Result<Vec<(String, f64)>, String> {
+    let (others, other_rates): (Vec<Slice>, Vec<Option<f64>>) = slices
+        .iter()
+        .zip(rates)
+        .filter(|(slice, _)| slice.name != reserved)
+        .map(|(slice, rate)| (slice.clone(), *rate))
+        .unzip();
+    room_for(limit, settings.min_cores, cores, others.len())?;
+    let mut plan = plan_limit(settings, limit - cores, &others, &other_rates);
+    let current = slices
+        .iter()
+        .find(|slice| slice.name == reserved)
+        .and_then(|slice| slice.quota_cores);
+    if current.is_none_or(|quota| (quota - cores).abs() >= 0.005) {
+        plan.push((reserved.to_string(), cores));
+    }
+    Ok(plan)
+}
+
+/// Whether the quotas read back from the slices are those of the
+/// reservation: the reserved slice at `cores` and the others, each with a
+/// quota, adding up to no more than `limit - cores`.
+pub fn reservation_in_force(limit: f64, reserved: &str, cores: f64, slices: &[Slice]) -> bool {
+    let mut others = 0.0;
+    let mut reserved_quota = None;
+    for slice in slices {
+        match (slice.name == reserved, slice.quota_cores) {
+            (true, quota) => reserved_quota = quota,
+            (false, Some(quota)) => others += quota,
+            (false, None) => return false,
+        }
+    }
+    reserved_quota.is_some_and(|quota| (quota - cores).abs() < 0.005) && others <= limit - cores + 0.005
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn a_reservation_lowers_the_others_first_and_never_breaks_the_limit() {
+        let mut settings = AgentSlices::default();
+        settings.slice_max_cores.insert("agents.slice".into(), 8.0);
+        let slices = [
+            quota_slice("agents.slice", Some(2.0)),
+            quota_slice("ide_a.slice", Some(5.0)),
+            quota_slice("ide_d.slice", Some(5.0)),
+        ];
+        let rates = [Some(0.5), Some(9.0), Some(9.0)];
+        let plan = plan_reserved(&settings, 12.0, "t_res_7.slice", 4.0, &slices, &rates).unwrap();
+        assert_eq!(plan.last(), Some(&("t_res_7.slice".to_string(), 4.0)), "{plan:?}");
+        let mut quotas: BTreeMap<String, f64> =
+            slices.iter().map(|s| (s.name.clone(), s.quota_cores.unwrap())).collect();
+        for (name, cores) in &plan {
+            quotas.insert(name.clone(), *cores);
+            assert!(quotas.values().sum::<f64>() <= 12.0 + 1e-9, "{plan:?}");
+        }
+        let others: f64 = quotas.iter().filter(|(n, _)| !n.starts_with("t_res")).map(|(_, c)| c).sum();
+        assert!(others <= 8.0 + 1e-9, "{quotas:?}");
+        assert!(quotas.values().all(|cores| *cores >= 1.0 - 1e-9), "{quotas:?}");
+        // Read back, the quotas are the reservation's.
+        let after: Vec<Slice> = quotas.iter().map(|(n, c)| quota_slice(n, Some(*c))).collect();
+        assert!(reservation_in_force(12.0, "t_res_7.slice", 4.0, &after));
+        assert!(!reservation_in_force(12.0, "t_res_7.slice", 4.0, &slices), "nothing reserved yet");
+    }
+
+    #[test]
+    fn a_reserved_slice_already_at_its_cores_is_not_set_again() {
+        let settings = AgentSlices::default();
+        let slices = [quota_slice("a.slice", Some(8.0)), quota_slice("t_res_7.slice", Some(4.0))];
+        let plan = plan_reserved(&settings, 12.0, "t_res_7.slice", 4.0, &slices, &[Some(9.0), Some(4.0)]).unwrap();
+        assert!(plan.is_empty(), "{plan:?}");
+    }
+
+    #[test]
+    fn a_reservation_that_would_starve_a_slice_is_refused() {
+        let settings = AgentSlices::default();
+        let slices: Vec<Slice> = (0..4).map(|i| quota_slice(&format!("s{i}.slice"), Some(3.0))).collect();
+        let error = plan_reserved(&settings, 12.0, "t_res_7.slice", 9.0, &slices, &[None; 4]).unwrap_err();
+        assert!(error.contains("at most 8 can be reserved"), "{error}");
+        assert!(room_for(12.0, 1.0, 8.0, 4).is_ok());
+        assert!(room_for(12.0, 1.0, 8.5, 4).is_err());
+        assert!(room_for(3.0, 1.0, 2.0, 1).is_ok());
+    }
+
+    #[test]
+    fn a_slice_without_a_quota_means_the_reservation_is_not_in_force() {
+        let slices = [quota_slice("a.slice", None), quota_slice("t_res_7.slice", Some(4.0))];
+        assert!(!reservation_in_force(12.0, "t_res_7.slice", 4.0, &slices));
+    }
 
     fn total(shares: &[f64]) -> f64 {
         shares.iter().sum()
@@ -296,6 +412,7 @@ mod tests {
             weight: Some(20),
             quota_cores: None,
             usage_usec: Some(usage),
+                populated: Some(true),
         };
         let mut meter = Meter::default();
         let start = Instant::now();
@@ -311,6 +428,7 @@ mod tests {
             weight: Some(20),
             quota_cores: None,
             usage_usec: Some(usage),
+                populated: Some(true),
         };
         let mut meter = Meter::default();
         let start = Instant::now();
@@ -328,6 +446,7 @@ mod tests {
             weight: Some(20),
             quota_cores: quota,
             usage_usec: Some(0),
+                populated: Some(true),
         }
     }
 
@@ -402,6 +521,7 @@ mod tests {
                     weight: Some(20),
                     quota_cores: quotas[i],
                     usage_usec: Some(usage[i]),
+                populated: Some(true),
                 })
                 .collect();
             let rates = meter.sample(&slices, start + Duration::from_secs(3 * round));
@@ -427,6 +547,7 @@ mod tests {
             weight: Some(20),
             quota_cores: quota,
             usage_usec: Some(0),
+                populated: Some(true),
         };
         // Quotas set earlier add up to 20 cores, above the 12-core limit.
         let slices = [

@@ -41,6 +41,24 @@ pub struct AgentSlices {
     pub min_cores: f64,
     /// Per-slice ceilings inside the shared limit, keyed by pattern.
     pub slice_max_cores: BTreeMap<String, f64>,
+    /// Most cores one `loadgate reserve` may take. None: two thirds of
+    /// `max_cores`.
+    pub reserve_max_cores: Option<f64>,
+    /// Longest a reservation may last, in minutes; the command then keeps
+    /// running at a normal share.
+    pub reserve_max_minutes: f64,
+    /// Reserved runs get the slice `<prefix>_<pid>.slice`, which the watcher
+    /// knows whatever the patterns say. Underscores only: a dash would nest
+    /// the slice under another one.
+    pub reserve_slice_prefix: String,
+}
+
+impl AgentSlices {
+    /// The most cores one reservation may take; None without a shared limit.
+    pub fn reserve_ceiling(&self) -> Option<f64> {
+        let limit = self.max_cores?;
+        Some(self.reserve_max_cores.unwrap_or(limit * 2.0 / 3.0).min(limit))
+    }
 }
 
 impl Default for AgentSlices {
@@ -51,6 +69,9 @@ impl Default for AgentSlices {
             max_cores: None,
             min_cores: 1.0,
             slice_max_cores: BTreeMap::new(),
+            reserve_max_cores: None,
+            reserve_max_minutes: 15.0,
+            reserve_slice_prefix: "loadgate_reserve".to_string(),
         }
     }
 }
@@ -63,6 +84,9 @@ struct RawAgentSlices {
     max_cores: Option<f64>,
     min_cores: Option<f64>,
     slice_max_cores: Option<BTreeMap<String, f64>>,
+    reserve_max_cores: Option<f64>,
+    reserve_max_minutes: Option<f64>,
+    reserve_slice_prefix: Option<String>,
 }
 
 impl RawAgentSlices {
@@ -85,12 +109,31 @@ impl RawAgentSlices {
         for (pattern, cores) in &slice_max_cores {
             positive(&format!("agent_slices.slice_max_cores.\"{pattern}\""), *cores)?;
         }
+        let reserve_max_cores = self
+            .reserve_max_cores
+            .map(|value| positive("agent_slices.reserve_max_cores", value))
+            .transpose()?;
+        let reserve_max_minutes = positive(
+            "agent_slices.reserve_max_minutes",
+            self.reserve_max_minutes.unwrap_or(defaults.reserve_max_minutes),
+        )?;
+        let reserve_slice_prefix = self.reserve_slice_prefix.unwrap_or(defaults.reserve_slice_prefix);
+        if reserve_slice_prefix.is_empty()
+            || !reserve_slice_prefix.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err(format!(
+                "agent_slices.reserve_slice_prefix must be letters, digits and underscores, not '{reserve_slice_prefix}'"
+            ));
+        }
         Ok(AgentSlices {
             patterns: self.patterns.unwrap_or_default(),
             cpu_weight,
             max_cores,
             min_cores,
             slice_max_cores,
+            reserve_max_cores,
+            reserve_max_minutes,
+            reserve_slice_prefix,
         })
     }
 }
@@ -311,9 +354,28 @@ min_cores = 0.5
             "[agent_slices]\nmin_cores = -1\n",
             "[agent_slices]\nmax_core = 4\n",
             "[agent_slices.slice_max_cores]\n\"a.slice\" = 0\n",
+            "[agent_slices]\nreserve_max_cores = 0\n",
+            "[agent_slices]\nreserve_max_minutes = -5\n",
+            "[agent_slices]\nreserve_slice_prefix = \"a-b\"\n",
+            "[agent_slices]\nreserve_slice_prefix = \"\"\n",
         ] {
             assert!(Config::from_toml(bad, 16).is_err(), "accepted {bad}");
         }
+    }
+
+    #[test]
+    fn reservation_limits_default_to_two_thirds_and_fifteen_minutes() {
+        let mut slices = Config::defaults(16).agent_slices;
+        assert_eq!(slices.reserve_ceiling(), None);
+        assert_eq!(slices.reserve_max_minutes, 15.0);
+        assert_eq!(slices.reserve_slice_prefix, "loadgate_reserve");
+        slices.max_cores = Some(12.0);
+        assert_eq!(slices.reserve_ceiling(), Some(8.0));
+        let text = "[agent_slices]\nmax_cores = 6\nreserve_max_cores = 9\nreserve_max_minutes = 5\nreserve_slice_prefix = \"t_res\"\n";
+        let slices = Config::from_toml(text, 16).unwrap().agent_slices;
+        assert_eq!(slices.reserve_ceiling(), Some(6.0), "never above the shared limit");
+        assert_eq!(slices.reserve_max_minutes, 5.0);
+        assert_eq!(slices.reserve_slice_prefix, "t_res");
     }
 
     #[test]

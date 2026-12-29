@@ -51,6 +51,7 @@ cargo test && cargo build --release && ./target/release/loadgate --help
 | `loadgate ledger report [--since 24h] [--by signature\|project\|session] [--json]` | CPU used per group over a time window, from `runs.log` |
 | `loadgate shell INVOCATION` | Meter one shell invocation; this is what `CLAUDE_CODE_SHELL_PREFIX` points at |
 | `loadgate capped [--cores N] -- CMD` | Run CMD locally at low priority on a few cores |
+| `loadgate reserve --cores N [--minutes M] [--json] -- CMD` | Run CMD with exactly N cores of the shared agent-slice limit, for timed runs |
 | `loadgate install [--apply [--record-only]]` | Print, or make, the Claude Code settings changes |
 | `loadgate install-backstop [--max-cores N] [--cpu-weight N] [--allowed-cpus LIST]` | Write the `agents.slice` unit and print the session wrapper |
 | `loadgate slices [status\|apply\|watch\|install] [--json]` | Keep the low CPU weight, and an optional shared core limit, on agent slices of any name |
@@ -314,6 +315,38 @@ more than the limit. A quota on each slice alone could not do this,
 because sibling slices do not share one. `docs/design.md`, "Agent slices",
 has the details. To remove it: `systemctl --user disable --now
 loadgate-slices.service`, then delete the unit file.
+
+### A fixed share for one timed run
+
+The shared limit moves each slice's quota with its use, so a benchmark or a
+timed game run inside an agent slice gets a quota that changes as it goes.
+`loadgate reserve` gives one run a fixed share instead:
+
+```bash
+loadgate reserve --cores 4 -- ./my-game --benchmark
+loadgate reserve --cores 4 --minutes 5 -- sh -c 'make bench'
+```
+
+The command runs in a slice of its own that the watcher holds at exactly
+N cores, while the other agent slices share the rest of `max_cores`. The
+watcher lowers them first; then the command starts in this terminal, with
+its environment, display and working directory. Signals reach it and the
+exit status is its own. One reservation runs at a time, for at most
+`reserve_max_cores` (default two thirds of `max_cores`) and
+`reserve_max_minutes` (default 15); after that the command goes on at a
+normal share. The reservation also ends when the command ends or is
+killed, when the terminal closes, or when the watcher stops. It is refused,
+with exit status 75, when the other slices could not each keep
+`min_cores`.
+
+At the end it prints, on stderr, how much of the reserved time the run was
+throttled and whether the share stayed fixed:
+
+```
+loadgate reserve: 2 cores held for the whole run (20s).
+  The run was throttled in 2 of 200 CPU periods (1.0%), 0.0 s in all; 1.98 cores used on average.
+  The share stayed fixed for the whole run, so the measurement counts.
+```
 
 ## The capped runner
 

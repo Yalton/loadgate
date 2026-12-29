@@ -12,7 +12,7 @@ use crate::ledger::{self, Record};
 use crate::signature;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::Command;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 /// Every Bash tool invocation ends by saving the working directory:
 /// `... && eval '<command>' < /dev/null && pwd -P >| /tmp/claude-1a2b-cwd`.
@@ -85,11 +85,16 @@ fn children_cpu() -> (f64, f64) {
 }
 
 static CHILD: AtomicI32 = AtomicI32::new(0);
+static HUNG_UP: AtomicBool = AtomicBool::new(false);
 
 /// Pass a signal sent to the wrapper on to the command. A signal from the
-/// terminal (Ctrl-C) already reaches the whole foreground group, so only
-/// signals sent by a process are forwarded.
+/// terminal (Ctrl-C, or a hangup when the terminal goes away) already
+/// reaches the whole foreground group, so only signals sent by a process
+/// are forwarded.
 extern "C" fn forward(signal: libc::c_int, info: *mut libc::siginfo_t, _context: *mut libc::c_void) {
+    if signal == libc::SIGHUP {
+        HUNG_UP.store(true, Ordering::Relaxed);
+    }
     let child = CHILD.load(Ordering::Relaxed);
     // SAFETY: the kernel passes a valid siginfo; kill is async-signal-safe.
     unsafe {
@@ -97,6 +102,18 @@ extern "C" fn forward(signal: libc::c_int, info: *mut libc::siginfo_t, _context:
             libc::kill(child, signal);
         }
     }
+}
+
+/// Forward TERM, INT, HUP and QUIT to `child` from now on (see `forward`).
+/// Used by `loadgate reserve` as well as the meter.
+pub fn forward_signals_to(child: i32) {
+    CHILD.store(child, Ordering::Relaxed);
+    forward_signals();
+}
+
+/// Whether this process has had a SIGHUP since it started forwarding.
+pub fn hung_up() -> bool {
+    HUNG_UP.load(Ordering::Relaxed)
 }
 
 fn forward_signals() {
