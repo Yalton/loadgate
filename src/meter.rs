@@ -10,14 +10,17 @@
 use crate::config::Config;
 use crate::ledger::{self, Record};
 use crate::signature;
+use crate::slices::builds;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 /// Every Bash tool invocation ends by saving the working directory:
 /// `... && eval '<command>' < /dev/null && pwd -P >| /tmp/claude-1a2b-cwd`.
+/// A command with a here-document comes without the ` < /dev/null`.
 const EVAL_MARKER: &str = " && eval ";
-const TAIL_MARKER: &str = " < /dev/null && pwd -P >| ";
+const TAIL_MARKER: &str = " && pwd -P >| ";
+const NO_STDIN: &str = " < /dev/null";
 const TAIL_END: &str = "-cwd";
 
 const MAX_RECORDED_COMMAND: usize = 2000;
@@ -29,6 +32,7 @@ pub fn tool_command(invocation: &str) -> Option<String> {
         return None;
     }
     let tail = invocation.rfind(TAIL_MARKER)?;
+    let tail = invocation[..tail].strip_suffix(NO_STDIN).map_or(tail, str::len);
     // The first `eval` and the last tail: the command itself may contain
     // either marker, the text before it does not.
     let eval = invocation[..tail].find(EVAL_MARKER)?;
@@ -71,17 +75,22 @@ fn unquote(word: &str) -> Option<String> {
     Some(out)
 }
 
-fn children_cpu() -> (f64, f64) {
+/// CPU seconds (user, system) of waited-for children, and the largest
+/// resident memory of any one of them in bytes.
+fn children_usage() -> (f64, f64, u64) {
     // SAFETY: getrusage fills the zeroed struct it is given.
     let usage = unsafe {
         let mut usage: libc::rusage = std::mem::zeroed();
         if libc::getrusage(libc::RUSAGE_CHILDREN, &mut usage) != 0 {
-            return (0.0, 0.0);
+            return (0.0, 0.0, 0);
         }
         usage
     };
     let seconds = |time: libc::timeval| time.tv_sec as f64 + time.tv_usec as f64 / 1e6;
-    (seconds(usage.ru_utime), seconds(usage.ru_stime))
+    // Linux counts ru_maxrss in kilobytes, macOS in bytes.
+    let unit = if cfg!(target_os = "macos") { 1 } else { 1024 };
+    let max_rss = (usage.ru_maxrss.max(0) as u64).saturating_mul(unit);
+    (seconds(usage.ru_utime), seconds(usage.ru_stime), max_rss)
 }
 
 static CHILD: AtomicI32 = AtomicI32::new(0);
@@ -146,6 +155,8 @@ struct Measured<'a> {
     user: f64,
     sys: f64,
     status: i32,
+    max_rss: Option<u64>,
+    memory_peak: Option<u64>,
 }
 
 fn record(measured: &Measured) -> Option<()> {
@@ -169,6 +180,8 @@ fn record(measured: &Measured) -> Option<()> {
         user: measured.user,
         sys: measured.sys,
         status: measured.status,
+        max_rss: measured.max_rss,
+        memory_peak: measured.memory_peak,
     };
     ledger::append(&dir, &record).ok()
 }
@@ -231,15 +244,46 @@ pub fn metered(args: &[String]) -> u8 {
     measure(&shell, &command, &command, session)
 }
 
-/// Run `SHELL -c script`, record it as `command`, return the exit code.
-fn measure(shell: &std::ffi::OsStr, script: &str, command: &str, session: Option<String>) -> u8 {
-    let cwd = std::env::current_dir().ok();
-    let start = ledger::now();
-    let clock = std::time::Instant::now();
-    let (user_before, sys_before) = children_cpu();
+/// The builds-slice plan for `command`, if any. Never panics or fails: a
+/// broken configuration or host only means no plan.
+fn build_plan(command: &str) -> Option<builds::Build> {
+    std::panic::catch_unwind(|| Config::load().ok().and_then(|config| builds::prepare(command, &config)))
+        .ok()
+        .flatten()
+}
 
-    let mut child = match Command::new(shell).arg("-c").arg(script).spawn() {
-        Ok(child) => child,
+/// Start `SHELL -c script`, in the builds slice when `build` says so. When
+/// the slice cannot take it, the command runs as before.
+fn start(
+    shell: &std::ffi::OsStr,
+    script: &str,
+    build: Option<&builds::Build>,
+) -> std::io::Result<(std::process::Child, Option<Box<dyn builds::PeakWatch>>)> {
+    if let Some(build) = build {
+        match build.spawn(shell, script) {
+            Ok(scoped) => return Ok((scoped.child, Some(scoped.peak))),
+            Err(reason) => eprintln!("loadgate: running this build outside the builds slice: {reason}"),
+        }
+    }
+    Command::new(shell).arg("-c").arg(script).spawn().map(|child| (child, None))
+}
+
+/// Run `SHELL -c script`, record it as `command`, return the exit code. A
+/// build may first wait for memory, or be refused with `builds::REFUSED`.
+fn measure(shell: &std::ffi::OsStr, script: &str, command: &str, session: Option<String>) -> u8 {
+    let build = build_plan(command);
+    if let Some(build) = &build {
+        if let Err(code) = build.wait_for_memory(command) {
+            return code;
+        }
+    }
+    let cwd = std::env::current_dir().ok();
+    let start_time = ledger::now();
+    let clock = std::time::Instant::now();
+    let (user_before, sys_before, _) = children_usage();
+
+    let (mut child, peak) = match start(shell, script, build.as_ref()) {
+        Ok(started) => started,
         Err(_) => return pass_through(script),
     };
     CHILD.store(child.id() as i32, Ordering::Relaxed);
@@ -248,7 +292,8 @@ fn measure(shell: &std::ffi::OsStr, script: &str, command: &str, session: Option
     CHILD.store(0, Ordering::Relaxed);
 
     let wall = clock.elapsed().as_secs_f64();
-    let (user_after, sys_after) = children_cpu();
+    let (user_after, sys_after, max_rss) = children_usage();
+    let memory_peak = peak.and_then(|peak| peak.finish());
     let code = match &status {
         Ok(status) => status
             .code()
@@ -260,11 +305,13 @@ fn measure(shell: &std::ffi::OsStr, script: &str, command: &str, session: Option
         command,
         cwd,
         session,
-        start,
+        start: start_time,
         wall,
         user: user_after - user_before,
         sys: sys_after - sys_before,
         status: code,
+        max_rss: Some(max_rss).filter(|&bytes| bytes > 0),
+        memory_peak,
     };
     // Bookkeeping must not change the command's result, even if it panics.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| record(&measured)));
@@ -300,6 +347,14 @@ mod tests {
             .as_deref(),
             Some("for i in 1 2; do timeout 1 sh -c \"while :; do :; done\" & done; wait; echo burned")
         );
+    }
+
+    #[test]
+    fn meter_extracts_a_here_document_command_that_keeps_its_stdin() {
+        let heredoc = format!(
+            "{PREAMBLE} && eval 'cat <<'\"'\"'EOF'\"'\"' > /dev/null\nx\nEOF\ncargo build' && pwd -P >| /tmp/claude-6465-cwd"
+        );
+        assert_eq!(tool_command(&heredoc).as_deref(), Some("cat <<'EOF' > /dev/null\nx\nEOF\ncargo build"));
     }
 
     #[test]

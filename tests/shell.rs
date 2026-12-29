@@ -177,3 +177,65 @@ fn hooks_exit_zero_when_the_state_directory_is_unusable() {
     }
     std::fs::remove_dir_all(&state).unwrap();
 }
+
+/// A config with the builds slice on and a memory check no machine passes.
+fn hungry_builds_config(state: &Path, wait_seconds: f64) {
+    let dir = state.join("config").join("loadgate");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        format!(
+            "offload_command = \"pool run --\"\n\n[builds]\nslice = \"loadgate_e2e_builds.slice\"\nmemory_max_gb = 1\n\
+             start_free_gb = 1000000\nrefuse_free_gb = 1000000\nwait_seconds = {wait_seconds}\ncheck_seconds = 0.1\n"
+        ),
+    )
+    .unwrap();
+}
+
+fn loadgate_with_config(state: &Path, args: &[&str]) -> Output {
+    Command::new(BINARY)
+        .args(args)
+        .env("LOADGATE_STATE_DIR", state)
+        .env("XDG_CONFIG_HOME", state.join("config"))
+        .env_remove("LOADGATE_CONFIG")
+        .env("SHELL", "/bin/sh")
+        .current_dir(state)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn shell_refuses_a_build_when_memory_is_short_and_names_the_pool() {
+    let state = scratch("refuse");
+    hungry_builds_config(&state, 0.3);
+    let build = "touch ran && cargo build --release";
+    let output = loadgate_with_config(&state, &["shell", &invocation(&state, build)]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(75), "{stderr}");
+    assert!(stderr.contains("loadgate: waiting for memory"), "{stderr}");
+    assert!(stderr.contains("build not started: memory is low"), "{stderr}");
+    assert!(stderr.contains("GB free"), "{stderr}");
+    assert!(stderr.contains("pool run -- touch ran && cargo build --release"), "{stderr}");
+    assert!(!state.join("ran").exists(), "a refused build must not run");
+    // Codex and OpenCode reach the same check through `loadgate metered`.
+    let metered = loadgate_with_config(&state, &["metered", "cargo test"]);
+    assert_eq!(metered.status.code(), Some(75));
+    std::fs::remove_dir_all(&state).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn shell_does_not_check_memory_for_other_commands() {
+    let state = scratch("notbuild");
+    hungry_builds_config(&state, 0.0);
+    let output = loadgate_with_config(&state, &["shell", &invocation(&state, "echo fine")]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "fine\n");
+    assert!(String::from_utf8_lossy(&output.stderr).is_empty());
+    let records = runs(&state);
+    assert_eq!(records.len(), 1);
+    assert!(records[0]["max_rss"].as_u64().is_some_and(|bytes| bytes > 0), "{:?}", records[0]);
+    std::fs::remove_dir_all(&state).unwrap();
+}

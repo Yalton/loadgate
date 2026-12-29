@@ -39,6 +39,22 @@ pub struct Record {
     pub user: f64,
     pub sys: f64,
     pub status: i32,
+    /// Largest resident memory of any one process of the run, in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rss: Option<u64>,
+    /// Peak memory of the whole run, its build servers included, when it ran
+    /// in the builds slice (the scope's `memory.peak`), in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_peak: Option<u64>,
+}
+
+impl Record {
+    /// The best measure of the run's memory: the larger of the scope's peak
+    /// and the largest process. The scope is sampled while it lives, so a
+    /// run shorter than one sample can show less than its own process.
+    pub fn memory(&self) -> Option<u64> {
+        self.memory_peak.max(self.max_rss)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -46,6 +62,10 @@ pub struct Run {
     pub t: f64,
     pub cpu: f64,
     pub wall: f64,
+    /// Peak memory in bytes (`Record::memory`); None for runs measured
+    /// before loadgate recorded memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -128,6 +148,11 @@ impl Entry {
         }
     }
 
+    /// The largest peak memory of the kept runs, in bytes.
+    pub fn peak_memory(&self) -> Option<u64> {
+        self.runs.iter().filter_map(|run| run.memory).max()
+    }
+
     fn last_seen(&self) -> f64 {
         self.runs.last().map(|run| run.t).unwrap_or(0.0)
     }
@@ -146,7 +171,7 @@ impl Ledger {
             Some(signature) => signature,
             None => return,
         };
-        let run = Run { t: record.t, cpu: record.user + record.sys, wall: record.wall };
+        let run = Run { t: record.t, cpu: record.user + record.sys, wall: record.wall, memory: record.memory() };
         let index = self
             .entries
             .iter()
@@ -433,6 +458,17 @@ fn seconds(value: f64) -> String {
 
 /// `rules_for` gives the seed list and repository file that apply to a
 /// repository root.
+/// Bytes as GB above one GB, else MB: `12.3 GB`, `640 MB`.
+fn memory_text(bytes: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    let mb = bytes as f64 / MB;
+    if mb >= 1024.0 {
+        format!("{:.1} GB", mb / 1024.0)
+    } else {
+        format!("{mb:.0} MB")
+    }
+}
+
 pub fn render(ledger: &Ledger, config: &Config, rules_for: &dyn Fn(Option<&str>) -> Rules) -> String {
     let mut out = String::new();
     if ledger.entries.is_empty() {
@@ -445,7 +481,7 @@ pub fn render(ledger: &Ledger, config: &Config, rules_for: &dyn Fn(Option<&str>)
                 .total_cmp(&a.stats().p90_cpu)
                 .then(a.signature.cmp(&b.signature))
         });
-        let rows: Vec<[String; 9]> = entries
+        let rows: Vec<[String; 10]> = entries
             .iter()
             .map(|entry| {
                 let stats = entry.stats();
@@ -458,6 +494,7 @@ pub fn render(ledger: &Ledger, config: &Config, rules_for: &dyn Fn(Option<&str>)
                     source.name().to_string(),
                     seconds(stats.p90_cpu),
                     format!("{:.1}", stats.cores),
+                    entry.peak_memory().map(memory_text).unwrap_or_else(|| "-".to_string()),
                     entry.runs.len().to_string(),
                     last.map(|run| format!("{} / {}", seconds(run.cpu), seconds(run.wall))).unwrap_or_default(),
                     last.map(|run| local_time(run.t)).unwrap_or_default(),
@@ -466,7 +503,7 @@ pub fn render(ledger: &Ledger, config: &Config, rules_for: &dyn Fn(Option<&str>)
                 ]
             })
             .collect();
-        let header = ["CLASS", "FROM", "P90 CPU s", "CORES", "RUNS", "LAST CPU / WALL s", "LAST RUN", "SIGNATURE", "REPOSITORY"];
+        let header = ["CLASS", "FROM", "P90 CPU s", "CORES", "PEAK MEM", "RUNS", "LAST CPU / WALL s", "LAST RUN", "SIGNATURE", "REPOSITORY"];
         let widths: Vec<usize> = (0..header.len())
             .map(|column| {
                 rows.iter()
@@ -484,7 +521,7 @@ pub fn render(ledger: &Ledger, config: &Config, rules_for: &dyn Fn(Option<&str>)
                     // Numbers right-aligned, text left-aligned, last column unpadded.
                     if column == header.len() - 1 {
                         cell.clone()
-                    } else if (2..=4).contains(&column) {
+                    } else if (2..=5).contains(&column) {
                         format!("{cell:>width$}", width = widths[column])
                     } else {
                         format!("{cell:<width$}", width = widths[column])
@@ -630,6 +667,8 @@ mod tests {
             user: cpu * 0.9,
             sys: cpu * 0.1,
             status: 0,
+            max_rss: None,
+            memory_peak: None,
         }
     }
 
@@ -640,7 +679,7 @@ mod tests {
             runs: runs
                 .iter()
                 .enumerate()
-                .map(|(index, &(cpu, wall))| Run { t: index as f64, cpu, wall })
+                .map(|(index, &(cpu, wall))| Run { t: index as f64, cpu, wall, memory: None })
                 .collect(),
         }
     }
@@ -884,5 +923,28 @@ mod tests {
         assert!(lines[2].starts_with("light") && lines[2].contains("tools/validate"));
         assert!(text.contains("Last metered command:"));
         assert!(render(&Ledger::default(), &config, &|_| Rules::none()).contains("The ledger is empty"));
+    }
+
+    #[test]
+    fn ledger_keeps_the_peak_memory_of_each_run() {
+        let mut build = record(NOW - 30.0, "cargo build", 60.0, 20.0);
+        build.max_rss = Some(900 * 1024 * 1024);
+        build.memory_peak = Some(6 * 1024 * 1024 * 1024);
+        let mut small = record(NOW - 20.0, "cargo build", 1.0, 1.0);
+        small.max_rss = Some(300 * 1024 * 1024);
+        small.memory_peak = Some(1024 * 1024);
+        let mut ledger = Ledger::default();
+        ledger.add(&build);
+        ledger.add(&small);
+        ledger.add(&record(NOW - 10.0, "cargo build", 1.0, 1.0));
+        let runs = &ledger.entries[0].runs;
+        assert_eq!(runs.iter().map(|run| run.memory).collect::<Vec<_>>(), [Some(6 << 30), Some(300 << 20), None]);
+        assert_eq!(ledger.entries[0].peak_memory(), Some(6 << 30));
+        let text = render(&ledger, &Config::defaults(16), &|_| Rules::none());
+        assert!(text.contains("PEAK MEM") && text.contains("6.0 GB"), "{text}");
+        assert_eq!(memory_text(640 * 1024 * 1024), "640 MB");
+        // A line written before memory was recorded still reads.
+        let old: Record = serde_json::from_str(r#"{"t":1,"session":null,"cwd":null,"root":null,"cmd":"x","target":"x","wall":1,"user":1,"sys":0,"status":0}"#).unwrap();
+        assert_eq!(old.memory(), None);
     }
 }

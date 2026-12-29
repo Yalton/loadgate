@@ -444,7 +444,7 @@ mod tests {
         Entry {
             root: Some("/repo".to_string()),
             signature: signature.to_string(),
-            runs: vec![Run { t: 1.0, cpu: 1.0, wall: 1.0 }, Run { t: 2.0, cpu, wall }],
+            runs: vec![Run { t: 1.0, cpu: 1.0, wall: 1.0, memory: None }, Run { t: 2.0, cpu, wall, memory: None }],
         }
     }
 

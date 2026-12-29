@@ -42,6 +42,8 @@ string; with none configured, loadgate offers only a capped local run.
    command at low priority on a few cores.
 5. **Backstop**: a systemd slice that limits how much CPU agent sessions can
    take from the desktop, whatever the gate decides.
+6. **Builds slice**: one memory limit for every build the meter starts, and
+   a free-memory check before each one (see "Builds slice").
 
 ## The gate
 
@@ -559,6 +561,83 @@ never went above the limit. The cases checked:
 - A new slice appearing that left no room for `min_cores`.
 - The environment, display and working directory reaching the command.
 
+## Builds slice
+
+Requirement (owner, 2026-12-29): all builds together may use at most a
+fixed amount of memory, so one build can no longer fill the machine and get
+the agents' servers killed. On 2026-12-29 a build used all 64 GB of the
+desktop and the out-of-memory handler killed the OpenCode server. The slice
+limits are on the builds, never on the agent slices: a limit there would
+throttle or kill the agents' own servers along with the builds.
+
+The `[builds]` table switches it on (`memory_max_gb` set). Then:
+
+- **Which commands.** A command is a build when one of its segments has a
+  signature from the `build` list in `src/seeds.toml` (`cargo build`,
+  `cargo test`, `dotnet build`, `msbuild`, `./gradlew`, `make`, `cmake`, and
+  so on), or a longer signature beginning with one, or one listed in
+  `builds.signatures`. Segments sent elsewhere (the offload command, `ssh`)
+  or run through `loadgate` itself do not count.
+- **Where it runs.** The meter starts the build with
+  `systemd-run --user --scope --slice=<builds.slice> --unit=loadgate-build-<pid>-<time>.scope`.
+  Build servers the build starts (VBCSCompiler, MSBuild nodes, Gradle and
+  Kotlin daemons) are children of that scope and stay in the slice after
+  the command ends, under the same limit. A server already running
+  elsewhere is not moved.
+- **The slice.** `MemoryMax` (`memory_max_gb`) is the hard limit for all
+  builds together: past it the kernel's OOM killer acts inside the slice
+  only, and systemd stops the scope it hit. `MemoryHigh` (`memory_high_gb`)
+  is where the kernel starts reclaiming and slowing the builds. Measured on
+  a Linux desktop: a build of anonymous memory that cannot be swapped stalls at
+  `MemoryHigh` (heavy pressure, not killed) rather than reaching
+  `MemoryMax`. `MemorySwapMax` (`swap_max_gb`) keeps builds from filling
+  swap. The meter sets the limits with `systemctl --user set-property
+  --runtime` before a build when the slice does not show them, and the
+  slice watcher puts them back while the slice runs. The watcher also keeps
+  the slice like an agent slice, with the low CPU weight and a share of
+  `agent_slices.max_cores`, so moving builds there does not take them out
+  of the CPU limit.
+- **Before it starts.** The meter reads `MemAvailable` from
+  `/proc/meminfo` and `some avg10` from `/proc/pressure/memory`. It starts
+  the build at once with at least `start_free_gb` available and pressure at
+  most `pressure_limit`. Otherwise it prints that it is waiting, with the
+  free memory, checks every `check_seconds` for up to `wait_seconds`, then
+  starts it, unless less than `refuse_free_gb` is available: then it
+  refuses with exit code 75 and a message naming the free memory and the
+  offload command. `LOADGATE=local` in front of the build skips the check,
+  not the slice. Unknown memory starts the build.
+- **Failing open.** The meter passes the scope a pipe;
+  `loadgate scope-started FD -- SHELL -c COMMAND` (internal) writes one
+  byte to it inside the scope and then becomes the shell, so the process id,
+  signals and exit status stay the command's. Without that byte, the scope
+  was not made and the build runs as before, with a one-line note on
+  stderr. `systemd-run` gets `--expand-environment=no`: systemd 254 and
+  later would otherwise expand `$VAR` in the command text before the shell
+  sees it. An older systemd rejects the option, and its builds run outside
+  the slice. A command that already runs inside the builds slice is not
+  wrapped again.
+- **Peak memory.** Every run records `max_rss`, the largest resident
+  memory of one of its processes (`getrusage`). A build in the slice also
+  records `memory_peak`, the scope's `memory.peak` sampled every 250 ms
+  while it lives. The ledger keeps the larger of the two per run and shows
+  the largest of the kept runs as `PEAK MEM`.
+- **Every harness.** Claude Code reaches the meter through its shell prefix
+  (`loadgate shell`). Codex, OpenCode, Gemini CLI and Antigravity reach it
+  through `loadgate metered`, which their before-tool hooks rewrite
+  commands into; that rewrite runs in record-only mode too, so no deny hook
+  has to be on.
+- **Other systems.** The machine-specific parts (free memory, pressure,
+  the slice, the scope) sit behind the `Host` trait in
+  `src/slices/builds.rs`. Linux implements it; on other systems there is no
+  host and builds run as before. On Linux without a systemd user manager
+  only the free-memory check applies.
+
+Not covered: a build started through `loadgate capped` or `loadgate
+reserve` runs in those commands' scopes, not in the builds slice; build
+servers started before the builds slice was switched on, or by a program
+that does not go through the meter (an editor's language server), stay
+where they are.
+
 ## Configuration
 
 `~/.config/loadgate/config.toml`:
@@ -583,6 +662,18 @@ reserve_slice_prefix = "loadgate_reserve"   # reserved runs get <prefix>_<pid>.s
 
 [agent_slices.slice_max_cores]   # optional ceilings inside the shared limit
 "agents.slice" = 8
+
+[builds]                         # see "Builds slice"; no memory_max_gb: off
+slice          = "builds.slice"  # letters, digits and underscores, then .slice
+# memory_max_gb  = 30            # MemoryMax for all builds together (GB = 1024^3 bytes)
+# memory_high_gb = 24            # MemoryHigh: the kernel slows builds from here
+# swap_max_gb    = 2             # MemorySwapMax; unset: no limit
+start_free_gb  = 16              # start at once with this much available
+refuse_free_gb = 8               # after waiting, refuse below this (exit 75)
+pressure_limit = 10              # wait while memory pressure (some avg10, %) is above this
+wait_seconds   = 120             # longest wait before starting or refusing
+check_seconds  = 5
+signatures     = []              # build signatures besides the compiled-in list
 ```
 
 Hook registration in `~/.claude/settings.json` (user level, so it applies

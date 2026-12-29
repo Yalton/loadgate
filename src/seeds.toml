@@ -7,3 +7,33 @@ heavy = [
     "godot --headless",
     "pytest -n",
 ]
+
+# Signatures of builds: when the [builds] table is on, the meter starts a
+# command with one of these (or a longer signature that begins with one)
+# inside the builds slice, which has a memory limit for all builds together.
+# This list does not make anything heavy.
+build = [
+    "cargo build",
+    "cargo test",
+    "cargo check",
+    "cargo run",
+    "cargo clippy",
+    "cargo bench",
+    "cargo install",
+    "cargo nextest",
+    "dotnet build",
+    "dotnet test",
+    "dotnet run",
+    "dotnet publish",
+    "msbuild",
+    "gradle",
+    "./gradlew",
+    "gradlew",
+    "mvn",
+    "./mvnw",
+    "make",
+    "ninja",
+    # Any cmake run: configure steps are cheap, and `cmake --build` is the
+    # build itself.
+    "cmake",
+]
