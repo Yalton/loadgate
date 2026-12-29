@@ -123,7 +123,8 @@ fn demand(rate: Option<f64>) -> Option<f64> {
 /// only by a big enough step (see `STEP_CORES`), except that a slice with no
 /// quota or one above its ceiling is always set, and smaller decreases are
 /// made too, largest first, when an increase would otherwise take the sum
-/// over the limit.
+/// over the limit, and smaller increases, largest first, while a whole step
+/// of the limit would otherwise stay unused (as after the limit is raised).
 pub fn plan_limit(
     settings: &AgentSlices,
     limit: f64,
@@ -167,6 +168,20 @@ pub fn plan_limit(
             break;
         }
         next[i] = Some(targets[i]);
+    }
+    let mut waiting: Vec<usize> = (0..slices.len())
+        .filter(|&i| next[i].is_none() && slices[i].quota_cores.is_some_and(|c| c < targets[i]))
+        .collect();
+    let rise = |i: usize| targets[i] - slices[i].quota_cores.unwrap_or(0.0);
+    waiting.sort_by(|&a, &b| rise(b).total_cmp(&rise(a)));
+    for i in waiting {
+        let unused = limit - after(&next);
+        if unused < STEP_CORES {
+            break;
+        }
+        if rise(i) <= unused {
+            next[i] = Some(targets[i]);
+        }
     }
     let mut planned: Vec<(bool, String, f64)> = slices
         .iter()
@@ -284,6 +299,50 @@ mod tests {
         let after: Vec<Slice> = quotas.iter().map(|(n, c)| quota_slice(n, Some(*c))).collect();
         assert!(reservation_in_force(12.0, "t_res_7.slice", 4.0, &after));
         assert!(!reservation_in_force(12.0, "t_res_7.slice", 4.0, &slices), "nothing reserved yet");
+    }
+
+    #[test]
+    fn a_raised_limit_reaches_many_busy_slices_though_each_gains_less_than_a_step() {
+        let settings = AgentSlices::default();
+        let mut slices: Vec<Slice> = (0..4).map(|i| quota_slice(&format!("s{i}.slice"), Some(3.0))).collect();
+        let rates = [Some(3.0); 4];
+        assert!(plan_limit(&settings, 12.0, &slices, &rates).is_empty());
+        for (name, cores) in plan_limit(&settings, 15.0, &slices, &rates) {
+            slices.iter_mut().find(|s| s.name == name).unwrap().quota_cores = Some(cores);
+        }
+        let sum: f64 = slices.iter().filter_map(|s| s.quota_cores).sum();
+        assert!(sum > 14.0 && sum <= 15.0 + 1e-9, "{sum}");
+        assert!(plan_limit(&settings, 15.0, &slices, &rates).is_empty(), "and then it is quiet");
+    }
+
+    #[test]
+    fn dropping_from_the_away_limit_takes_one_round_and_leaves_a_reservation_alone() {
+        let settings = AgentSlices::default();
+        let apply = |slices: &[Slice], plan: Vec<(String, f64)>| -> BTreeMap<String, f64> {
+            let mut quotas: BTreeMap<String, f64> =
+                slices.iter().map(|s| (s.name.clone(), s.quota_cores.unwrap())).collect();
+            quotas.extend(plan);
+            quotas
+        };
+        // Small steps that the damping alone would hold back.
+        let slices = [
+            quota_slice("a.slice", Some(5.5)),
+            quota_slice("b.slice", Some(4.9)),
+            quota_slice("c.slice", Some(4.6)),
+        ];
+        let rates = [Some(9.0), Some(9.0), Some(9.0)];
+        let quotas = apply(&slices, plan_limit(&settings, 12.0, &slices, &rates));
+        assert!(quotas.values().sum::<f64>() <= 12.0 + 1e-9, "{quotas:?}");
+
+        let slices = [
+            quota_slice("a.slice", Some(6.0)),
+            quota_slice("b.slice", Some(5.0)),
+            quota_slice("t_res_7.slice", Some(4.0)),
+        ];
+        let plan = plan_reserved(&settings, 12.0, "t_res_7.slice", 4.0, &slices, &rates).unwrap();
+        let quotas = apply(&slices, plan);
+        assert!(quotas.values().sum::<f64>() <= 12.0 + 1e-9, "{quotas:?}");
+        assert_eq!(quotas["t_res_7.slice"], 4.0);
     }
 
     #[test]

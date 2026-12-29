@@ -445,10 +445,58 @@ The controller keeps these guarantees:
 - Decreases are applied before increases. A slice with no quota, or one
   above its ceiling, is always set. A decrease smaller than the step is
   made anyway, largest first, when an increase would otherwise take the
-  sum over the limit.
+  sum over the limit. Increases smaller than the step are made too, largest
+  first, while a whole core of the limit would otherwise stay unused, as
+  after the limit is raised.
 - When the watcher stops, the last quotas stay in force, and they still
   add up to no more than the limit. A slice created while it is stopped
   has no quota until it runs again (`Restart=always`).
+
+### Away from the desktop
+
+`[agent_slices.away]` gives the shared limit a second, higher value for the
+time nobody is at the desktop. It is off unless the table is there.
+
+- `idle_command` prints how many milliseconds ago the keyboard or mouse was
+  last used, as the last word of its output. Once that reaches
+  `idle_minutes`, each of `in_use_commands` is asked whether something shows
+  that a person is there all the same (a film, a game, a call): exit status
+  0 means yes, 1 means no.
+- Only when the idle time is long enough and every command says no does
+  the limit become `away.max_cores`.
+- Whatever cannot be told counts as somebody being there: a command that
+  fails, prints something else, or takes longer than `command_seconds`, and
+  a check that stopped running.
+- While the higher limit is in force the idle time is read every
+  `check_seconds`, on a thread of its own. Input wakes the controller, which
+  lowers the quotas in that same round. The in-use commands run every 10 s
+  then.
+- `max_cores` stays the limit everything else is measured against. A
+  reservation is admitted against it, so one made while nobody is there
+  still fits when the limit drops, and it keeps exactly its cores through
+  both changes. `slice_max_cores` and the memory limit of the builds slice
+  do not change either.
+
+The commands are configuration because every desktop answers differently.
+logind's `IdleHint` is not enough by itself: a desktop that never blanks
+its screen may never set it. On GNOME, the compositor has the idle time of
+the real session, and private displays that agents use do not count in it:
+
+```toml
+[agent_slices.away]
+max_cores    = 15
+idle_minutes = 10
+idle_command = "busctl --user call org.gnome.Mutter.IdleMonitor /org/gnome/Mutter/IdleMonitor/Core org.gnome.Mutter.IdleMonitor GetIdletime"
+in_use_commands = ["$HOME/.config/loadgate/desktop-in-use.sh"]
+```
+
+`docs/examples/desktop-in-use.sh` is such an in-use command for PipeWire or
+PulseAudio and Steam. It has options for programs that hold a sound stream
+open without playing, and for a wallpaper that asks for the screen to stay
+on.
+
+`slices status` shows the limit in force and the reason; the watcher logs
+each change.
 
 `loadgate slices` (or `slices status --json`) shows the matching slices
 with their weight and quota, and the reservation in force. `loadgate
@@ -766,6 +814,14 @@ reserve_slice_prefix = "loadgate_reserve"   # reserved runs get <prefix>_<pid>.s
 
 [agent_slices.slice_max_cores]   # optional ceilings inside the shared limit
 "agents.slice" = 8
+
+# [agent_slices.away]            # see "Away from the desktop"; no table: off
+# max_cores       = 15           # the shared limit while nobody is there
+# idle_minutes    = 10
+# idle_command    = "..."        # prints milliseconds since the last input; needed
+# in_use_commands = []           # each exits 0: somebody is there, 1: not
+# check_seconds   = 1            # how often input is looked for while away
+# command_seconds = 2            # longest one command may take
 
 [builds]                         # see "Builds slice"; no memory_max_gb: off
 slice          = "builds.slice"  # letters, digits and underscores, then .slice

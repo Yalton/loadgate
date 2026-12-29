@@ -9,6 +9,7 @@ mod hook;
 mod install;
 mod ledger;
 mod meter;
+mod probe;
 mod seed;
 mod signature;
 mod slices;

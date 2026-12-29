@@ -316,6 +316,14 @@ because sibling slices do not share one. `docs/design.md`, "Agent slices",
 has the details. To remove it: `systemctl --user disable --now
 loadgate-slices.service`, then delete the unit file.
 
+The limit can be higher while nobody is at the desktop
+(`[agent_slices.away]`, off by default): after some minutes without
+keyboard or mouse, and with no film, game or call running, it becomes
+`away.max_cores`, and it is back at `max_cores` about a second after the
+next input. What counts is decided by commands you configure;
+`docs/examples/desktop-in-use.sh` is one for PipeWire, PulseAudio and
+Steam. See `docs/design.md`, "Away from the desktop".
+
 ### A fixed share for one timed run
 
 The shared limit moves each slice's quota with its use, so a benchmark or a
