@@ -19,6 +19,7 @@
 use crate::config::{Builds, Config};
 use crate::signature::{self, Analysis, Exempt};
 use std::ffi::OsString;
+use std::path::Path;
 use std::process::Child;
 use std::time::{Duration, Instant};
 
@@ -231,7 +232,15 @@ fn describe(memory: &Memory) -> String {
 
 fn elsewhere(offload: Option<&str>, command: &str) -> String {
     match offload {
-        Some(offload) => format!("run it on the compute pool: {offload} {command}"),
+        // A compound command goes whole inside `sh -c`, as the gate
+        // suggests it: a prefix alone would send only the first part.
+        Some(offload) => {
+            let simple = signature::analyze(command, &signature::Options::default()).simple;
+            match crate::gate::rewritten(offload, command, simple) {
+                Some(line) => format!("run it on the compute pool: {line}"),
+                None => format!("run it on the compute pool through: {offload} sh -c '<the command>'"),
+            }
+        }
         None => "run it on another machine (no offload_command is configured)".to_string(),
     }
 }
@@ -290,18 +299,27 @@ fn signatures(builds: &Builds) -> Vec<String> {
     signatures
 }
 
-/// The build plan for `command`; None when it is not a build, the builds
-/// slice is off, there is no host, or this process already runs inside the
-/// slice (a build started from a build).
-pub fn prepare(command: &str, config: &Config) -> Option<Build> {
+/// Whether `command`, run in the repository at `root`, is a build. The root
+/// makes an absolute path to a repository script (`/repo/tools/validate`)
+/// read as the signature the meter records and the gate checks
+/// (`tools/validate`), so a configured signature matches it.
+fn classify(command: &str, config: &Config, root: Option<&Path>) -> Kind {
+    let options = signature::Options {
+        offload_command: config.offload_command.clone(),
+        root: root.map(Path::to_path_buf),
+        ..signature::Options::default()
+    };
+    kind(&signature::analyze(command, &options), &signatures(&config.builds))
+}
+
+/// The build plan for `command`, run in the repository at `root`; None when
+/// it is not a build, the builds slice is off, there is no host, or this
+/// process already runs inside the slice (a build started from a build).
+pub fn prepare(command: &str, config: &Config, root: Option<&Path>) -> Option<Build> {
     if !config.builds.enabled() {
         return None;
     }
-    let options = signature::Options {
-        offload_command: config.offload_command.clone(),
-        ..signature::Options::default()
-    };
-    let Kind::Build { checked } = kind(&signature::analyze(command, &options), &signatures(&config.builds)) else {
+    let Kind::Build { checked } = classify(command, config, root) else {
         return None;
     };
     plan(config, checked)
@@ -598,6 +616,28 @@ mod tests {
         let stopped = limit_message(&b, Some("vapula run --"), "cargo build");
         assert!(stopped.contains("30 GB memory limit"), "{stopped}");
         assert!(stopped.contains("vapula run -- cargo build"), "{stopped}");
+    }
+
+    #[test]
+    fn a_compound_command_goes_to_the_pool_whole() {
+        let b = builds();
+        let refused = refused_message(&b, &memory(5.0, 0.0), Some("vapula run --"), "touch ran && cargo build");
+        assert!(refused.contains("vapula run -- sh -c 'touch ran && cargo build'"), "{refused}");
+        let quoted = limit_message(&b, Some("vapula run --"), "echo 'a b' ; make");
+        assert!(quoted.contains(r"vapula run -- sh -c 'echo '\''a b'\'' ; make'"), "{quoted}");
+        let long = limit_message(&b, Some("vapula run --"), "make\nmake install");
+        assert!(long.contains("through: vapula run -- sh -c '<the command>'"), "{long}");
+    }
+
+    #[test]
+    fn an_absolute_path_to_a_repository_script_matches_its_signature() {
+        let mut config = Config::defaults(16);
+        config.builds = Builds { signatures: vec!["tools/validate".to_string()], ..builds() };
+        let root = Path::new("/repo");
+        for command in ["/repo/tools/validate", "./tools/validate --fast", "tools/validate"] {
+            assert_eq!(classify(command, &config, Some(root)), Kind::Build { checked: true }, "{command}");
+        }
+        assert_eq!(classify("/elsewhere/tools/validate", &config, Some(root)), Kind::NotBuild);
     }
 
     struct Fake(Vec<(u32, u32, &'static str, &'static str, &'static str)>);

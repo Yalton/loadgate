@@ -493,14 +493,18 @@ fn watch(interval: Duration) -> Result<bool, Error> {
     };
     println!("Watching {} every {}s.", dir.display(), interval.as_secs());
     start_mover();
+    // A limit that cannot be set fails the same way every round; say it once.
+    let mut last_kept: Option<String> = None;
     loop {
         match load_settings() {
             Ok(fresh) => settings = fresh,
             Err(err) => eprintln!("keeping the last good configuration: {err}"),
         }
-        if let Some(kept) = Config::load().ok().and_then(|config| builds::keep_slice(&config.builds)) {
-            println!("{kept}");
+        let kept = Config::load().ok().and_then(|config| builds::keep_slice(&config.builds));
+        if let Some(line) = kept.as_ref().filter(|line| last_kept.as_ref() != Some(*line)) {
+            println!("{line}");
         }
+        last_kept = kept;
         let reserved = state.as_deref().and_then(|state| reservation::live(state, crate::ledger::now()));
         let mut answer = Answer::default();
         match scan_watched(&dir, &settings) {

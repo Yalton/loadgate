@@ -59,7 +59,7 @@ fn shell_quote(text: &str) -> String {
 /// The command to copy: the original with `prefix` in front. A compound
 /// command is wrapped in `sh -c`, because a prefix would only reach its
 /// first part. None when it cannot be shown on one line.
-fn rewritten(prefix: &str, command: &str, simple: bool) -> Option<String> {
+pub(crate) fn rewritten(prefix: &str, command: &str, simple: bool) -> Option<String> {
     let command = command.trim();
     if command.contains('\n') || command.len() > 1000 {
         return None;

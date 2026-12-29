@@ -244,10 +244,14 @@ pub fn metered(args: &[String]) -> u8 {
     measure(&shell, &command, &command, session)
 }
 
-/// The builds-slice plan for `command`, if any. Never panics or fails: a
-/// broken configuration or host only means no plan.
+/// The builds-slice plan for `command`, run in the current directory's
+/// repository, if any. Never panics or fails: a broken configuration or
+/// host only means no plan.
 fn build_plan(command: &str) -> Option<builds::Build> {
-    std::panic::catch_unwind(|| Config::load().ok().and_then(|config| builds::prepare(command, &config)))
+    std::panic::catch_unwind(|| {
+        let root = std::env::current_dir().ok().as_deref().and_then(signature::repository_root);
+        Config::load().ok().and_then(|config| builds::prepare(command, &config, root.as_deref()))
+    })
         .ok()
         .flatten()
 }
