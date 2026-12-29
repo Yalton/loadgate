@@ -48,6 +48,7 @@ cargo test && cargo build --release && ./target/release/loadgate --help
 | `loadgate hook post` | `PostToolUse` hook for the Bash tool |
 | `loadgate ledger` | Print measured command costs and their classes |
 | `loadgate ledger forget SIGNATURE` | Remove a signature from the ledger |
+| `loadgate ledger report [--since 24h] [--by signature\|project\|session] [--json]` | CPU used per group over a time window, from `runs.log` |
 | `loadgate shell INVOCATION` | Meter one shell invocation; this is what `CLAUDE_CODE_SHELL_PREFIX` points at |
 | `loadgate capped [--cores N] -- CMD` | Run CMD locally at low priority on a few cores |
 | `loadgate install [--apply [--record-only]]` | Print, or make, the Claude Code settings changes |
@@ -155,6 +156,10 @@ servers pass through unmeasured. The post hook merges new lines into
 Files are in `~/.local/state/loadgate/` (or `$XDG_STATE_HOME/loadgate`, or
 `$LOADGATE_STATE_DIR`): `runs.log` holds every measurement, `ledger.json`
 the last 8 runs per signature. Entries not seen for 30 days are dropped.
+Because the ledger keeps so few runs, it cannot say what used the CPU
+yesterday; `loadgate ledger report` can. It sums every run started in the
+window (default the last 24 hours) from `runs.log` and `runs.log.1`, by
+signature, repository or session, most CPU first.
 
 Measured cost on a 16-core machine at load 33: the wrapper adds about 1 ms
 to a Bash call, and each hook takes 4 ms (median) to 8 ms (95th percentile).

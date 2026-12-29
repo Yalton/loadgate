@@ -346,6 +346,17 @@ cleared only by runs made directly, while the machine is not loaded.
 `loadgate ledger` prints the table; `loadgate ledger forget SIGNATURE`
 removes an entry. The owner must be able to see why a command was denied.
 
+`loadgate ledger report` answers a different question: what used the CPU
+over a time window. Frequent commands push their older runs out of the
+ledger, so it reads `runs.log` and `runs.log.1` instead, under the shared
+lock so a rotation cannot fall between the two. It sums the runs started in
+the window under the signature each record was credited to, the same one
+the ledger folds under, grouped by signature, repository root or session.
+The window reaches back only as far as the older log, about 16 MB of
+records. The meter records the harness's own tool calls, not the processes
+they start, so a wrapper script and what it runs are one record and nothing
+is counted twice, unless a recorded command itself runs `loadgate metered`.
+
 ## The capped runner
 
 `loadgate capped [--cores N] -- CMD` runs the command locally at `nice 19`

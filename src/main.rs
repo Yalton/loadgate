@@ -33,6 +33,8 @@ Commands:
   ledger                Print measured command costs and their classes
   ledger forget SIGNATURE
                         Remove a signature from the ledger
+  ledger report [--since 24h] [--by signature|project|session] [--json]
+                        CPU used per group over a time window, from runs.log
   shell INVOCATION      Meter one shell invocation (for CLAUDE_CODE_SHELL_PREFIX;
                         also runs when started under the name loadgate-shell)
   capped [--cores N] -- CMD
