@@ -38,8 +38,6 @@ pub struct Builds {
     /// Hard limit for all builds together (MemoryMax). None: the feature is
     /// off, builds run where they are started and nothing is checked.
     pub memory_max_gb: Option<f64>,
-    /// Where the kernel starts slowing the builds down (MemoryHigh).
-    pub memory_high_gb: Option<f64>,
     /// Swap the builds may use together (MemorySwapMax). None: no limit.
     pub swap_max_gb: Option<f64>,
     /// A build starts at once with at least this much memory available.
@@ -68,12 +66,11 @@ impl Default for Builds {
         Builds {
             slice: "builds.slice".to_string(),
             memory_max_gb: None,
-            memory_high_gb: None,
             swap_max_gb: None,
             start_free_gb: 16.0,
             refuse_free_gb: 8.0,
             pressure_limit: 10.0,
-            wait_seconds: 120.0,
+            wait_seconds: 60.0,
             check_seconds: 5.0,
             signatures: Vec::new(),
         }
@@ -85,7 +82,11 @@ impl Default for Builds {
 struct RawBuilds {
     slice: Option<String>,
     memory_max_gb: Option<f64>,
-    memory_high_gb: Option<f64>,
+    /// No longer used: builds are not slowed down before the hard limit,
+    /// because a build that crawls for hours is worse than one stopped with
+    /// a message. Accepted and ignored, so an older configuration still loads.
+    #[allow(dead_code)]
+    memory_high_gb: Option<toml::Value>,
     swap_max_gb: Option<f64>,
     start_free_gb: Option<f64>,
     refuse_free_gb: Option<f64>,
@@ -107,13 +108,7 @@ impl RawBuilds {
         };
         let size = |name: &str, value: Option<f64>| value.map(|value| at_least(name, value, 0.0)).transpose();
         let memory_max_gb = size("memory_max_gb", self.memory_max_gb)?;
-        let memory_high_gb = size("memory_high_gb", self.memory_high_gb)?;
         let swap_max_gb = size("swap_max_gb", self.swap_max_gb)?;
-        if let (Some(high), Some(max)) = (memory_high_gb, memory_max_gb) {
-            if high > max {
-                return Err(format!("builds.memory_high_gb ({high}) must not be above builds.memory_max_gb ({max})"));
-            }
-        }
         if memory_max_gb == Some(0.0) {
             return Err("builds.memory_max_gb must be above 0; leave it out to switch the builds slice off".to_string());
         }
@@ -134,7 +129,6 @@ impl RawBuilds {
         Ok(Builds {
             slice,
             memory_max_gb,
-            memory_high_gb,
             swap_max_gb,
             start_free_gb,
             refuse_free_gb,
@@ -519,7 +513,7 @@ min_cores = 0.5
         assert_eq!(config.builds.start_free_gb, 16.0);
         assert_eq!(config.builds.refuse_free_gb, 8.0);
         assert_eq!(config.builds.pressure_limit, 10.0);
-        assert_eq!(config.builds.wait_seconds, 120.0);
+        assert_eq!(config.builds.wait_seconds, 60.0);
         assert_eq!(config.builds.check_seconds, 5.0);
         assert_eq!(config.agent_slices.builds_slice, None);
     }
@@ -530,7 +524,6 @@ min_cores = 0.5
         let config = Config::from_toml(text, 16).unwrap();
         assert!(config.builds.enabled());
         assert_eq!(config.builds.memory_max_gb, Some(30.0));
-        assert_eq!(config.builds.memory_high_gb, Some(24.0));
         assert_eq!(config.builds.swap_max_gb, Some(2.0));
         assert_eq!(config.builds.signatures, ["just build"]);
         assert_eq!(config.agent_slices.builds_slice.as_deref(), Some("builds.slice"));
@@ -541,7 +534,6 @@ min_cores = 0.5
         for bad in [
             "[builds]\nmemory_max_gb = 0\n",
             "[builds]\nmemory_max_gb = -1\n",
-            "[builds]\nmemory_max_gb = 10\nmemory_high_gb = 20\n",
             "[builds]\nstart_free_gb = 4\nrefuse_free_gb = 8\n",
             "[builds]\ncheck_seconds = 0\n",
             "[builds]\nslice = \"a-b.slice\"\n",

@@ -6,10 +6,18 @@
 //! id, terminal and standard streams: output streams as it is written,
 //! signals reach the command directly, and the exit status is the
 //! command's own.
+//!
+//! With the builds slice switched on (`[builds]`), the command is heavy work
+//! by definition, so it runs in that slice under the shared memory limit,
+//! after the same free-memory check as a metered build. loadgate then stays
+//! as the command's parent, passes signals on and reports when the memory
+//! limit stopped it; see docs/design.md section "Builds slice".
 
 use crate::config::Config;
+use crate::slices::builds;
+use std::ffi::OsString;
 use std::fmt;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::Command;
 
 const USAGE: &str = "\
@@ -19,7 +27,9 @@ Usage: loadgate capped [--cores N] -- CMD [ARG...]
               (default: capped_cores from the configuration, 4)
 
 Runs CMD at nice 19 inside a transient systemd scope whose CPU quota is
-N cores. Output, signals and the exit status are the command's own.
+N cores. Output, signals and the exit status are the command's own. With
+[builds] configured, the scope is in the builds slice, under its memory
+limit, and CMD may first wait for free memory or be refused (exit 75).
 ";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -126,22 +136,55 @@ pub fn capped_command(cores: f64, command: &[String]) -> Vec<String> {
     line
 }
 
-/// Runs the command; returns only on failure to start it.
-pub fn run(args: &[String]) -> Result<(), Error> {
+/// Runs the command; returns its exit status, or an error when it could
+/// not be started.
+pub fn run(args: &[String]) -> Result<u8, Error> {
     let request = match parse_args(args)? {
         Parsed::Help => {
             print!("{USAGE}");
-            return Ok(());
+            return Ok(0);
         }
         Parsed::Run(request) => request,
     };
-    let cores = match request.cores {
-        Some(cores) => cores,
-        None => Config::load().map_err(|err| Error::Config(err.to_string()))?.capped_cores as f64,
+    let config = Config::load();
+    let cores = match (request.cores, &config) {
+        (Some(cores), _) => cores,
+        (None, Ok(config)) => config.capped_cores as f64,
+        (None, Err(err)) => return Err(Error::Config(err.to_string())),
     };
+    let build = config.ok().and_then(|config| builds::prepare_heavy(&config));
+    if let Some(build) = build {
+        if let Some(code) = run_in_builds_slice(&build, cores, &request.command)? {
+            return Ok(code);
+        }
+    }
     let line = capped_command(cores, &request.command);
     let err = Command::new(&line[0]).args(&line[1..]).exec();
     Err(Error::Exec(format!("cannot start systemd-run: {err}")))
+}
+
+/// Run the command capped in the builds slice and wait for it. Ok(None):
+/// the slice could not take it, so the caller runs it as before.
+fn run_in_builds_slice(build: &builds::Build, cores: f64, command: &[String]) -> Result<Option<u8>, Error> {
+    let text = crate::slices::reserve::quote(command);
+    if let Err(code) = build.wait_for_memory(&text) {
+        return Ok(Some(code));
+    }
+    let mut program: Vec<OsString> = ["nice", "-n", "19", "--"].iter().map(Into::into).collect();
+    program.extend(command.iter().map(Into::into));
+    let scoped = match build.spawn(&program, &[format!("CPUQuota={}", quota(cores))]) {
+        Ok(scoped) => scoped,
+        Err(reason) => {
+            eprintln!("loadgate capped: running this command outside the builds slice: {reason}");
+            return Ok(None);
+        }
+    };
+    let mut child = scoped.child;
+    crate::meter::forward_signals_to(child.id() as i32);
+    let status = child.wait().map_err(|err| Error::Exec(format!("cannot wait for the command: {err}")))?;
+    let code = status.code().or_else(|| status.signal().map(|signal| 128 + signal)).unwrap_or(1);
+    build.report_end(&scoped.watch.finish(code), &text);
+    Ok(Some(code.clamp(0, 255) as u8))
 }
 
 #[cfg(test)]

@@ -255,15 +255,33 @@ fn apply_one(slice: &str, assignment: String) -> Change {
     }
 }
 
-/// Set the weight on every slice that does not have it yet. Slices of
-/// reserved runs keep the default weight: a low weight would let other
-/// desktop work starve a run whose share is meant to be fixed.
-pub fn apply_weights(settings: &AgentSlices, slices: &[Slice]) -> Vec<Change> {
+/// systemd's CPUWeight when none is set.
+const DEFAULT_WEIGHT: u32 = 100;
+
+/// The weight a slice should have: the default for the slice under a live
+/// reservation (`reserved`), as for the slices of reserved runs, because a
+/// low weight would let other desktop work starve a run whose share is
+/// meant to be fixed; None (left alone) for an idle reserved-run slice; the
+/// configured low weight for the rest. The builds slice can be reserved, and
+/// goes back to the low weight when the reservation ends.
+fn wanted_weight(settings: &AgentSlices, name: &str, reserved: Option<&str>) -> Option<u32> {
+    if reserved == Some(name) {
+        Some(DEFAULT_WEIGHT)
+    } else if is_reserve_slice(settings, name) {
+        None
+    } else {
+        Some(settings.cpu_weight)
+    }
+}
+
+/// Set the weight on every slice that does not have the one it should.
+pub fn apply_weights(settings: &AgentSlices, slices: &[Slice], reserved: Option<&str>) -> Vec<Change> {
     slices
         .iter()
-        .filter(|slice| !is_reserve_slice(settings, &slice.name))
-        .filter(|slice| slice.weight != Some(settings.cpu_weight))
-        .map(|slice| apply_one(&slice.name, format!("CPUWeight={}", settings.cpu_weight)))
+        .filter_map(|slice| {
+            let wanted = wanted_weight(settings, &slice.name, reserved)?;
+            (slice.weight != Some(wanted)).then(|| apply_one(&slice.name, format!("CPUWeight={wanted}")))
+        })
         .collect()
 }
 
@@ -415,7 +433,7 @@ fn status(json: bool) -> Result<bool, Error> {
 fn apply(json: bool) -> Result<bool, Error> {
     let settings = load_settings()?;
     let slices = scan(&locate()?, &settings.patterns)?;
-    let changes = apply_weights(&settings, &slices);
+    let changes = apply_weights(&settings, &slices, None);
     if json {
         let list: Vec<_> = changes
             .iter()
@@ -469,7 +487,8 @@ fn watch(interval: Duration) -> Result<bool, Error> {
         let mut answer = Answer::default();
         match scan_watched(&dir, &settings) {
             Ok(slices) => {
-                report(&apply_weights(&settings, &slices));
+                let held = reserved.as_ref().filter(|r| ended.as_ref().is_none_or(|e| e.id != r.id));
+                report(&apply_weights(&settings, &slices, held.map(|r| r.slice.as_str())));
                 let rates = meter.sample(&slices, Instant::now());
                 if let Some(limit) = settings.max_cores {
                     let announce = |ended: &Option<Ended>| beat(None, ended);
@@ -673,6 +692,18 @@ mod tests {
         assert!(!matches("agents.slice", "agents.slicex"));
         assert!(!matches("a?c", "ac"));
         assert!(!matches("*x*y", "aaxbb"));
+    }
+
+    #[test]
+    fn a_reserved_builds_slice_gets_the_default_weight_until_the_reservation_ends() {
+        let settings = AgentSlices::default();
+        let low = Some(settings.cpu_weight);
+        assert_eq!(wanted_weight(&settings, "builds.slice", None), low);
+        assert_eq!(wanted_weight(&settings, "builds.slice", Some("builds.slice")), Some(DEFAULT_WEIGHT));
+        assert_eq!(wanted_weight(&settings, "agents.slice", Some("builds.slice")), low);
+        let own = reserve_slice(&settings, 7);
+        assert_eq!(wanted_weight(&settings, &own, None), None);
+        assert_eq!(wanted_weight(&settings, &own, Some(&own)), Some(DEFAULT_WEIGHT));
     }
 
     #[test]

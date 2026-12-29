@@ -70,8 +70,7 @@ capped_cores = 4
 
 # One memory limit for all builds the meter starts; unset memory_max_gb: off.
 # [builds]
-# memory_max_gb = 30    # hard limit for all builds together
-# memory_high_gb = 24   # the kernel slows builds from here
+# memory_max_gb = 30    # hard limit for all builds together; a build over it is stopped
 # swap_max_gb = 2
 "#;
 

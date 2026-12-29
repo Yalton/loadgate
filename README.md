@@ -359,8 +359,7 @@ in the configuration, every build the meter starts runs in one slice
 offload_command = "vapula run --"   # named when a build is refused
 
 [builds]
-memory_max_gb  = 30    # hard limit for all builds together
-memory_high_gb = 24    # the kernel slows builds from here
+memory_max_gb  = 30    # hard limit for all builds together; a build over it is stopped
 swap_max_gb    = 2
 ```
 
@@ -370,15 +369,24 @@ in `src/seeds.toml`, plus `builds.signatures`). It runs in its own scope
 inside the slice, so build servers it starts stay there after it ends. This
 covers every harness: Claude Code through `loadgate shell`, and Codex,
 OpenCode, Gemini CLI and Antigravity through `loadgate metered`. Their
-record-only hooks already rewrite commands into that form.
+record-only hooks already rewrite commands into that form. Commands run
+through `loadgate capped` or `loadgate reserve` run in the builds slice too,
+whatever they are; a reservation then holds the builds slice at its cores.
 
 Before a build starts, loadgate checks free memory. It starts at once with
 16 GB available and calm memory pressure. Otherwise it says it is waiting
-and checks again every 5 seconds for up to 2 minutes. If less than 8 GB is
+and checks again every 5 seconds for up to a minute. If less than 8 GB is
 still free after that, it refuses with exit code 75:
 
 ```
-loadgate: build not started: memory is low (5.2 GB free, memory pressure 30.0%; a build needs at least 8 GB) after waiting 120 s. Wait and try again, or run it on the compute pool: vapula run -- cargo build
+loadgate: build not started: memory is low (5.2 GB free, memory pressure 30.0%; a build needs at least 8 GB) after waiting 60 s. Wait and try again, or run it on the compute pool: vapula run -- cargo build
+```
+
+There is no slowdown before the limit: when all builds together reach it,
+the kernel stops the build that went over, and loadgate says so:
+
+```
+loadgate: the build was stopped because the builds slice reached the 30 GB memory limit, shared by all builds on this machine. Run fewer builds at once, use fewer build jobs, or run it on the compute pool: vapula run -- cargo build
 ```
 
 `LOADGATE=local cargo build` skips the check, but not the slice. Every run
