@@ -7,7 +7,10 @@
 //! free memory first: it starts at once, waits, or refuses with exit code
 //! 75. A build it starts runs in a transient scope inside the builds slice,
 //! so the build servers it leaves behind (VBCSCompiler, MSBuild nodes,
-//! Gradle daemons) stay in that slice too, under the same limit.
+//! Gradle daemons) stay in that slice too, under the same limit. When the
+//! limit stops a build, the meter says so and names the offload command.
+//! `loadgate capped` and `loadgate reserve` ask `prepare_heavy`: every
+//! command they run counts as a build.
 //!
 //! Everything that touches the machine sits behind `Host`. Linux implements
 //! it with /proc, cgroup v2 and `systemd-run`; elsewhere there is no host and
@@ -15,7 +18,7 @@
 
 use crate::config::{Builds, Config};
 use crate::signature::{self, Analysis, Exempt};
-use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::process::Child;
 use std::time::{Duration, Instant};
 
@@ -37,15 +40,24 @@ pub struct Memory {
     pub pressure: Option<f64>,
 }
 
-/// Peak memory of one started build, read when it ends.
-pub trait PeakWatch: Send {
-    /// Stop watching; the largest memory use seen, in bytes.
-    fn finish(self: Box<Self>) -> Option<u64>;
+/// What was seen of one started build when it ended.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Ended {
+    /// The largest memory use seen, in bytes.
+    pub peak: Option<u64>,
+    /// The kernel stopped the build because the slice reached its limit.
+    pub out_of_memory: bool,
+}
+
+/// Watches one started build until it ends.
+pub trait RunWatch: Send {
+    /// Stop watching, once the build's process has exited with `code`.
+    fn finish(self: Box<Self>, code: i32) -> Ended;
 }
 
 pub struct Scoped {
     pub child: Child,
-    pub peak: Box<dyn PeakWatch>,
+    pub watch: Box<dyn RunWatch>,
 }
 
 /// The machine-specific parts of the builds slice.
@@ -56,9 +68,10 @@ pub trait Host {
     /// Make sure the slice carries the configured limits before a build
     /// starts in it.
     fn prepare_slice(&self, builds: &Builds) -> Result<(), String>;
-    /// Start `shell -c script` in a new scope inside the slice. Err: the
+    /// Start `program` (with its arguments) in a new scope inside the
+    /// slice, with the extra systemd `properties` on the scope. Err: the
     /// scope could not be made and nothing was run.
-    fn spawn(&self, builds: &Builds, shell: &OsStr, script: &str) -> Result<Scoped, String>;
+    fn spawn(&self, builds: &Builds, program: &[OsString], properties: &[String]) -> Result<Scoped, String>;
 }
 
 /// The host of this machine; None where builds are not limited.
@@ -202,6 +215,15 @@ pub fn refused_message(builds: &Builds, memory: &Memory, offload: Option<&str>, 
     )
 }
 
+pub fn limit_message(builds: &Builds, offload: Option<&str>, command: &str) -> String {
+    let limit = builds.memory_max_gb.map_or("its".to_string(), |gb| format!("the {gb} GB"));
+    format!(
+        "loadgate: the build was stopped because the builds slice reached {limit} memory limit, \
+         shared by all builds on this machine. Run fewer builds at once or with fewer jobs, or {}",
+        elsewhere(offload, command)
+    )
+}
+
 /// A build about to start, with the host that will run it.
 pub struct Build {
     host: Box<dyn Host>,
@@ -237,6 +259,21 @@ pub fn prepare(command: &str, config: &Config) -> Option<Build> {
     let Kind::Build { checked } = kind(&signature::analyze(command, &options), &signatures(&config.builds)) else {
         return None;
     };
+    plan(config, checked)
+}
+
+/// The plan for a heavy job started through `loadgate capped` or `loadgate
+/// reserve`. Those runners are what agents are told to use for their
+/// heaviest work, builds or not, so every command they run counts as a
+/// build. None as for `prepare`, except that any command qualifies.
+pub fn prepare_heavy(config: &Config) -> Option<Build> {
+    if !config.builds.enabled() {
+        return None;
+    }
+    plan(config, true)
+}
+
+fn plan(config: &Config, checked: bool) -> Option<Build> {
     let host = host()?;
     if host.in_slice(&config.builds.slice) {
         return None;
@@ -287,11 +324,29 @@ impl Build {
         }
     }
 
-    /// Start the build in the slice. Err: it could not be put there; the
-    /// caller then runs it as before, so a broken slice never stops a build.
-    pub fn spawn(&self, shell: &OsStr, script: &str) -> Result<Scoped, String> {
+    /// The slice the build runs in.
+    pub fn slice(&self) -> &str {
+        &self.builds.slice
+    }
+
+    /// Make sure the slice exists with the configured limits.
+    pub fn prepare_slice(&self) -> Result<(), String> {
+        self.host.prepare_slice(&self.builds)
+    }
+
+    /// Start `program` in the slice, with extra systemd `properties` on its
+    /// scope. Err: it could not be put there; the caller then runs it as
+    /// before, so a broken slice never stops a build.
+    pub fn spawn(&self, program: &[OsString], properties: &[String]) -> Result<Scoped, String> {
         self.host.prepare_slice(&self.builds)?;
-        self.host.spawn(&self.builds, shell, script)
+        self.host.spawn(&self.builds, program, properties)
+    }
+
+    /// Say why the build ended when the memory limit stopped it.
+    pub fn report_end(&self, ended: &Ended, command: &str) {
+        if ended.out_of_memory {
+            eprintln!("{}", limit_message(&self.builds, self.offload.as_deref(), command));
+        }
     }
 }
 
@@ -300,7 +355,7 @@ mod tests {
     use super::*;
 
     fn builds() -> Builds {
-        Builds { memory_max_gb: Some(30.0), memory_high_gb: Some(24.0), ..Builds::default() }
+        Builds { memory_max_gb: Some(30.0), ..Builds::default() }
     }
 
     fn memory(free_gb: f64, pressure: f64) -> Memory {
@@ -372,11 +427,11 @@ mod tests {
     fn little_memory_or_pressure_waits_then_starts_or_refuses() {
         let b = builds();
         assert_eq!(admit(&b, &memory(12.0, 0.0), 0.0), Admit::Wait);
-        assert_eq!(admit(&b, &memory(30.0, 25.0), 60.0), Admit::Wait);
-        assert_eq!(admit(&b, &memory(4.0, 0.0), 119.0), Admit::Wait);
-        assert_eq!(admit(&b, &memory(12.0, 0.0), 120.0), Admit::Start);
-        assert_eq!(admit(&b, &memory(30.0, 25.0), 120.0), Admit::Start);
-        assert_eq!(admit(&b, &memory(7.9, 0.0), 120.0), Admit::Refuse);
+        assert_eq!(admit(&b, &memory(30.0, 25.0), 30.0), Admit::Wait);
+        assert_eq!(admit(&b, &memory(4.0, 0.0), 59.0), Admit::Wait);
+        assert_eq!(admit(&b, &memory(12.0, 0.0), 60.0), Admit::Start);
+        assert_eq!(admit(&b, &memory(30.0, 25.0), 60.0), Admit::Start);
+        assert_eq!(admit(&b, &memory(7.9, 0.0), 60.0), Admit::Refuse);
     }
 
     #[test]
@@ -394,7 +449,10 @@ mod tests {
         assert!(refused.contains("vapula run -- cargo build"), "{refused}");
         let waiting = waiting_message(&b, &memory(11.0, 0.0), None, "cargo build");
         assert!(waiting.starts_with("loadgate: waiting for memory"), "{waiting}");
-        assert!(waiting.contains("11.0 GB free") && waiting.contains("120 s"), "{waiting}");
+        assert!(waiting.contains("11.0 GB free") && waiting.contains("60 s"), "{waiting}");
         assert!(waiting.contains("another machine"), "{waiting}");
+        let stopped = limit_message(&b, Some("vapula run --"), "cargo build");
+        assert!(stopped.contains("30 GB memory limit"), "{stopped}");
+        assert!(stopped.contains("vapula run -- cargo build"), "{stopped}");
     }
 }

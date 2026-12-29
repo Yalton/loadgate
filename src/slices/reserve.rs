@@ -12,6 +12,13 @@
 //! ends, when this process dies, when the terminal closes or when the
 //! watcher stops; a command still running then goes on at a normal share.
 //! At the end it prints how much of the reserved time the run was throttled.
+//!
+//! With the builds slice switched on (`[builds]`), a reserved command is
+//! heavy work by definition, so the reservation is for the builds slice
+//! itself: the command runs there under the shared memory limit, after the
+//! same free-memory check as a metered build, and its scope gets the top CPU
+//! weight inside the slice, so other builds running there at the same time
+//! take only what it leaves of the reserved cores.
 
 use super::limit::room_for;
 use super::reservation::{self, Hold, Reservation};
@@ -19,13 +26,18 @@ use super::{is_reserve_slice, locate, parse_cpu_max, reserve_slice, retire_slice
 use std::fmt;
 use std::io::Write;
 use std::os::unix::process::ExitStatusExt;
+use super::builds;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 /// Exit status when the reservation cannot be made now; the command did not run.
 pub const EXIT_REFUSED: u8 = 75;
 const POLL: Duration = Duration::from_millis(200);
+/// systemd's highest CPUWeight, for a reserved run's scope in the builds
+/// slice.
+const TOP_WEIGHT: u32 = 10000;
 
 const USAGE: &str = "\
 Usage: loadgate reserve --cores N [--minutes M] [--json] -- COMMAND [ARG...]
@@ -335,7 +347,8 @@ fn say(text: &str) {
     let _ = writeln!(std::io::stderr(), "{text}");
 }
 
-fn quote(words: &[String]) -> String {
+/// `words` as one shell command line, quoted where needed.
+pub(crate) fn quote(words: &[String]) -> String {
     words
         .iter()
         .map(|word| {
@@ -421,11 +434,15 @@ struct Made {
     pending: Pending,
     record: Reservation,
     minutes: f64,
+    /// The slice is this run's own and is retired when it empties; false
+    /// for the builds slice, which other builds share.
+    own_slice: bool,
 }
 
 /// Check the request, take the lock, write the reservation and wait until
-/// the watcher has lowered the other slices.
-fn make(request: &Request) -> Result<Made, Error> {
+/// the watcher has lowered the other slices. `shared_slice`: reserve that
+/// slice instead of one of this run's own.
+fn make(request: &Request, shared_slice: Option<&str>) -> Result<Made, Error> {
     let settings = super::load_settings().map_err(|err| Error::Config(err.to_string()))?;
     let (limit, minutes) = check_limits(&settings, request)?;
     let state = reservation::dir().ok_or_else(|| Error::Config("HOME is not set".to_string()))?;
@@ -453,7 +470,8 @@ fn make(request: &Request) -> Result<Made, Error> {
             })
         })?;
     let pid = std::process::id();
-    let slice = reserve_slice(&settings, pid);
+    let own_slice = shared_slice.is_none();
+    let slice = shared_slice.map_or_else(|| reserve_slice(&settings, pid), str::to_string);
     let mut pending = Pending { state: state.clone(), hold: Some(hold) };
     let manager = locate().map_err(|err| Error::Refused(err.to_string()))?;
     let others = scan_watched(&manager, &settings)
@@ -478,10 +496,12 @@ fn make(request: &Request) -> Result<Made, Error> {
     write_record(&state, &record)?;
     if let Err(err) = await_watcher(&state, &record.id, beat.interval_seconds) {
         pending.release();
-        retire_if_empty(&manager, &record.slice);
+        if own_slice {
+            retire_if_empty(&manager, &record.slice);
+        }
         return Err(err);
     }
-    Ok(Made { state, manager, pending, record, minutes })
+    Ok(Made { state, manager, pending, record, minutes, own_slice })
 }
 
 fn write_record(state: &Path, record: &Reservation) -> Result<(), Error> {
@@ -545,21 +565,55 @@ impl Watch {
     }
 }
 
+/// The builds slice plan for a reserved command: None when the builds
+/// slice is off or cannot be made ready, so the run gets a slice of its own.
+fn build_plan() -> Option<builds::Build> {
+    let build = crate::config::Config::load().ok().and_then(|config| builds::prepare_heavy(&config))?;
+    match build.prepare_slice() {
+        Ok(()) => Some(build),
+        Err(reason) => {
+            say(&format!("loadgate reserve: running outside the builds slice: {reason}"));
+            None
+        }
+    }
+}
+
+/// Start the reserved command: in the builds slice through `build`, else
+/// with `systemd-run` in the reserved slice.
+fn start(made: &Made, build: Option<&builds::Build>, command: &[String]) -> Result<(Child, Option<Box<dyn builds::RunWatch>>), Error> {
+    if let Some(build) = build {
+        let program: Vec<OsString> = command.iter().map(Into::into).collect();
+        match build.spawn(&program, &[format!("CPUWeight={TOP_WEIGHT}")]) {
+            Ok(scoped) => return Ok((scoped.child, Some(scoped.watch))),
+            Err(reason) => say(&format!("loadgate reserve: cannot watch the build in its own scope: {reason}")),
+        }
+    }
+    let child = Command::new("systemd-run")
+        .args(["--user", "--scope", "--quiet", "--collect"])
+        .arg(format!("--slice={}", made.record.slice))
+        .arg("--")
+        .args(command)
+        .spawn()
+        .map_err(|err| Error::Start(format!("cannot start systemd-run: {err}")))?;
+    Ok((child, None))
+}
+
 /// Make the reservation and run the command; returns its exit status.
 fn run(request: Request) -> Result<u8, Error> {
-    let mut made = make(&request)?;
+    let build = build_plan();
+    let text = quote(&request.command);
+    if let Some(build) = &build {
+        if let Err(code) = build.wait_for_memory(&text) {
+            return Ok(code);
+        }
+    }
+    let mut made = make(&request, build.as_ref().map(builds::Build::slice))?;
     let clock = Instant::now();
     made.record.deadline = crate::ledger::now() + made.minutes * 60.0;
     write_record(&made.state, &made.record)?;
     let cgroup = made.manager.join(&made.record.slice);
     let before = Counters::read(&cgroup);
-    let mut child = Command::new("systemd-run")
-        .args(["--user", "--scope", "--quiet", "--collect"])
-        .arg(format!("--slice={}", made.record.slice))
-        .arg("--")
-        .args(&request.command)
-        .spawn()
-        .map_err(|err| Error::Start(format!("cannot start systemd-run: {err}")))?;
+    let (mut child, run_watch) = start(&made, build.as_ref(), &request.command)?;
     crate::meter::forward_signals_to(child.id() as i32);
 
     let mut watch = Watch { quota_held: true, ..Watch::default() };
@@ -581,6 +635,9 @@ fn run(request: Request) -> Result<u8, Error> {
         Some(status) => status.code().or_else(|| status.signal().map(|signal| 128 + signal)).unwrap_or(1),
         None => 1,
     };
+    if let (Some(build), Some(run_watch)) = (&build, run_watch) {
+        build.report_end(&run_watch.finish(exit_code), &text);
+    }
     let whole_run = watch.window.is_none();
     let (reserved_seconds, at_end, ended) =
         watch.window.unwrap_or((run_seconds, last, "the command ended".to_string()));
@@ -596,9 +653,11 @@ fn run(request: Request) -> Result<u8, Error> {
         other_quota: watch.other_quota,
         exit_code,
     };
-    // Give the scope a moment to empty before retiring the slice.
-    std::thread::sleep(POLL);
-    retire_if_empty(&made.manager, &made.record.slice);
+    if made.own_slice {
+        // Give the scope a moment to empty before retiring the slice.
+        std::thread::sleep(POLL);
+        retire_if_empty(&made.manager, &made.record.slice);
+    }
     say(&if request.json { render_json(&outcome) } else { render(&outcome) });
     Ok(exit_code.clamp(0, 255) as u8)
 }

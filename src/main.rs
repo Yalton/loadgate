@@ -152,7 +152,7 @@ fn main() -> ExitCode {
         }
         Ok(Command::Ledger) => ExitCode::from(ledger::command(&args[1..])),
         Ok(Command::Capped) => match capped::run(&args[1..]) {
-            Ok(()) => ExitCode::SUCCESS,
+            Ok(code) => ExitCode::from(code),
             Err(err) => {
                 eprintln!("loadgate capped: {err}");
                 match err {

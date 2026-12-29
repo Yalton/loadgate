@@ -365,7 +365,8 @@ is counted twice, unless a recorded command itself runs `loadgate metered`.
 inside a transient systemd scope with a CPU quota of N cores (default 4).
 It streams output and returns the command's exit status. It is the fallback
 when nothing remote is available and for work that must stay local but
-should not take the whole machine.
+should not take the whole machine. With the builds slice on, its scope runs
+in that slice, under the shared memory limit (see "Builds slice").
 
 ## The backstop
 
@@ -468,6 +469,20 @@ others with the usual controller, so the sum never goes above
 `max_cores`. The reserved slice keeps the default CPU weight of 100: a
 quota is only a ceiling, and the low agent weight would let other desktop
 work take the cores the run was given.
+
+With the builds slice on, the reservation is for the builds slice itself,
+so the reserved command stays under the memory limit for all builds. A
+cgroup sits in one place in the tree: a slice of its own with a memory
+limit of its own would let reserved runs and other builds together pass
+the limit, and a slice nested under the builds slice would be held by the
+builds slice's quota and its low weight. So the watcher holds the builds
+slice at exactly N cores, with the default weight while the reservation
+is live and the low weight again after it. The command runs in its own
+scope there with `CPUWeight=10000`, so other builds started meanwhile
+take only what it leaves of the N cores. The closing report reads the
+builds slice's counters, so it includes those other builds. The builds
+slice is never retired at the end. The free-memory check runs before the
+reservation is made, so a run waiting for memory holds no cores.
 
 The two processes share three files in `<state dir>/reserve/`:
 
@@ -584,19 +599,42 @@ The `[builds]` table switches it on (`memory_max_gb` set). Then:
   Kotlin daemons) are children of that scope and stay in the slice after
   the command ends, under the same limit. A server already running
   elsewhere is not moved.
-- **The slice.** `MemoryMax` (`memory_max_gb`) is the hard limit for all
-  builds together: past it the kernel's OOM killer acts inside the slice
-  only, and systemd stops the scope it hit. `MemoryHigh` (`memory_high_gb`)
-  is where the kernel starts reclaiming and slowing the builds. Measured on
-  a Linux desktop: a build of anonymous memory that cannot be swapped stalls at
-  `MemoryHigh` (heavy pressure, not killed) rather than reaching
-  `MemoryMax`. `MemorySwapMax` (`swap_max_gb`) keeps builds from filling
-  swap. The meter sets the limits with `systemctl --user set-property
+- **The slice.** `MemoryMax` (`memory_max_gb`) is the only memory limit
+  and the hard one for all builds together. Near it the kernel first
+  reclaims page cache; past it the OOM killer acts inside the slice only,
+  and systemd stops the scope it hit. There is no `MemoryHigh`, and the
+  slice is set to `MemoryHigh=infinity` so an older value is taken off
+  (owner decision, 2026-12-29: a build that crawls for hours is worse than
+  one stopped with a clear message). Measured on a Linux desktop: with a
+  `MemoryHigh` below `MemoryMax`, a build of anonymous memory that cannot be
+  swapped stalls at `MemoryHigh` under heavy pressure and never reaches
+  `MemoryMax`. `memory_high_gb` in an older configuration is accepted and
+  ignored. `MemorySwapMax` (`swap_max_gb`) keeps builds from filling swap.
+  The meter sets the limits with `systemctl --user set-property
   --runtime` before a build when the slice does not show them, and the
   slice watcher puts them back while the slice runs. The watcher also keeps
   the slice like an agent slice, with the low CPU weight and a share of
   `agent_slices.max_cores`, so moving builds there does not take them out
-  of the CPU limit.
+  of the CPU limit. When the slice does not exist yet, the meter starts it
+  empty (`systemctl --user start`), so the watcher sees it at once.
+- **When the limit stops a build.** The scope runs without `--collect`, so
+  a scope the kernel stopped for memory stays as a failed unit with result
+  `oom-kill`. While the build runs, the meter samples the scope's
+  `memory.events`; when the build's process has ended by a signal, it also
+  reads the unit's result (waiting up to 2 s for systemd to settle) and
+  then resets the failed unit. Either way, when the memory limit stopped
+  the build it prints that the build was stopped at the builds slice's
+  limit, shared by all builds on the machine, and names the offload
+  command. The exit status stays the command's (143 when systemd stopped
+  the scope).
+- **Capped and reserved runs.** `loadgate capped` and `loadgate reserve`
+  are what agents use for their heaviest jobs, builds or not, so with the
+  builds slice on, every command they run counts as a build: same memory
+  check, and its scope runs in the builds slice. `loadgate capped` keeps
+  its CPU quota and `nice 19` on the scope, and stays the command's parent
+  instead of replacing itself, so it can report the memory limit. `loadgate
+  reserve` reserves the builds slice itself (see "Reserved runs"). The
+  meter does not wrap `loadgate capped` or `loadgate reserve` again.
 - **Before it starts.** The meter reads `MemAvailable` from
   `/proc/meminfo` and `some avg10` from `/proc/pressure/memory`. It starts
   the build at once with at least `start_free_gb` available and pressure at
@@ -632,9 +670,7 @@ The `[builds]` table switches it on (`memory_max_gb` set). Then:
   host and builds run as before. On Linux without a systemd user manager
   only the free-memory check applies.
 
-Not covered: a build started through `loadgate capped` or `loadgate
-reserve` runs in those commands' scopes, not in the builds slice; build
-servers started before the builds slice was switched on, or by a program
+Not covered: build servers started before the builds slice was switched on, or by a program
 that does not go through the meter (an editor's language server), stay
 where they are.
 
@@ -666,12 +702,11 @@ reserve_slice_prefix = "loadgate_reserve"   # reserved runs get <prefix>_<pid>.s
 [builds]                         # see "Builds slice"; no memory_max_gb: off
 slice          = "builds.slice"  # letters, digits and underscores, then .slice
 # memory_max_gb  = 30            # MemoryMax for all builds together (GB = 1024^3 bytes)
-# memory_high_gb = 24            # MemoryHigh: the kernel slows builds from here
 # swap_max_gb    = 2             # MemorySwapMax; unset: no limit
 start_free_gb  = 16              # start at once with this much available
 refuse_free_gb = 8               # after waiting, refuse below this (exit 75)
 pressure_limit = 10              # wait while memory pressure (some avg10, %) is above this
-wait_seconds   = 120             # longest wait before starting or refusing
+wait_seconds   = 60              # longest wait before starting or refusing
 check_seconds  = 5
 signatures     = []              # build signatures besides the compiled-in list
 ```

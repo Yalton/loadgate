@@ -258,10 +258,11 @@ fn start(
     shell: &std::ffi::OsStr,
     script: &str,
     build: Option<&builds::Build>,
-) -> std::io::Result<(std::process::Child, Option<Box<dyn builds::PeakWatch>>)> {
+) -> std::io::Result<(std::process::Child, Option<Box<dyn builds::RunWatch>>)> {
     if let Some(build) = build {
-        match build.spawn(shell, script) {
-            Ok(scoped) => return Ok((scoped.child, Some(scoped.peak))),
+        let program = [shell.to_os_string(), "-c".into(), script.into()];
+        match build.spawn(&program, &[]) {
+            Ok(scoped) => return Ok((scoped.child, Some(scoped.watch))),
             Err(reason) => eprintln!("loadgate: running this build outside the builds slice: {reason}"),
         }
     }
@@ -282,7 +283,7 @@ fn measure(shell: &std::ffi::OsStr, script: &str, command: &str, session: Option
     let clock = std::time::Instant::now();
     let (user_before, sys_before, _) = children_usage();
 
-    let (mut child, peak) = match start(shell, script, build.as_ref()) {
+    let (mut child, watch) = match start(shell, script, build.as_ref()) {
         Ok(started) => started,
         Err(_) => return pass_through(script),
     };
@@ -293,7 +294,6 @@ fn measure(shell: &std::ffi::OsStr, script: &str, command: &str, session: Option
 
     let wall = clock.elapsed().as_secs_f64();
     let (user_after, sys_after, max_rss) = children_usage();
-    let memory_peak = peak.and_then(|peak| peak.finish());
     let code = match &status {
         Ok(status) => status
             .code()
@@ -301,6 +301,11 @@ fn measure(shell: &std::ffi::OsStr, script: &str, command: &str, session: Option
             .unwrap_or(1),
         Err(_) => 1,
     };
+    let ended = watch.map(|watch| watch.finish(code)).unwrap_or_default();
+    if let Some(build) = &build {
+        build.report_end(&ended, command);
+    }
+    let memory_peak = ended.peak;
     let measured = Measured {
         command,
         cwd,
