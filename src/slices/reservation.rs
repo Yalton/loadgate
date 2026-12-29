@@ -191,6 +191,21 @@ mod tests {
         }
     }
 
+    /// Wait until nobody holds the lock. Other tests in this process start
+    /// children; a child forked while a lock file is open keeps a copy of
+    /// its descriptor until it execs, and with it the lock, for a moment
+    /// after this test has dropped its hold.
+    fn released(dir: &Path) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while held(dir) {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        true
+    }
+
     #[test]
     fn reservation_lock_is_exclusive_and_ends_with_its_holder() {
         let dir = scratch("lock");
@@ -200,7 +215,7 @@ mod tests {
         // A second open file description is refused, even in this process.
         assert!(Hold::try_take(&dir).unwrap().is_none());
         drop(hold);
-        assert!(!held(&dir));
+        assert!(released(&dir));
         assert!(Hold::try_take(&dir).unwrap().is_some());
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -213,6 +228,7 @@ mod tests {
         assert_eq!(live(&dir, 150.0), Some(reservation(200.0)));
         assert_eq!(live(&dir, 200.0), None, "past the deadline");
         drop(hold);
+        assert!(released(&dir));
         assert_eq!(live(&dir, 150.0), None, "holder gone");
         assert_eq!(read_reservation(&dir), None, "the leftover record is removed");
         std::fs::remove_dir_all(&dir).unwrap();
