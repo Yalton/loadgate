@@ -17,8 +17,10 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 /// Every Bash tool invocation ends by saving the working directory:
 /// `... && eval '<command>' < /dev/null && pwd -P >| /tmp/claude-1a2b-cwd`.
+/// A command with a here-document comes without the ` < /dev/null`.
 const EVAL_MARKER: &str = " && eval ";
-const TAIL_MARKER: &str = " < /dev/null && pwd -P >| ";
+const TAIL_MARKER: &str = " && pwd -P >| ";
+const NO_STDIN: &str = " < /dev/null";
 const TAIL_END: &str = "-cwd";
 
 const MAX_RECORDED_COMMAND: usize = 2000;
@@ -30,6 +32,7 @@ pub fn tool_command(invocation: &str) -> Option<String> {
         return None;
     }
     let tail = invocation.rfind(TAIL_MARKER)?;
+    let tail = invocation[..tail].strip_suffix(NO_STDIN).map_or(tail, str::len);
     // The first `eval` and the last tail: the command itself may contain
     // either marker, the text before it does not.
     let eval = invocation[..tail].find(EVAL_MARKER)?;
@@ -344,6 +347,14 @@ mod tests {
             .as_deref(),
             Some("for i in 1 2; do timeout 1 sh -c \"while :; do :; done\" & done; wait; echo burned")
         );
+    }
+
+    #[test]
+    fn meter_extracts_a_here_document_command_that_keeps_its_stdin() {
+        let heredoc = format!(
+            "{PREAMBLE} && eval 'cat <<'\"'\"'EOF'\"'\"' > /dev/null\nx\nEOF\ncargo build' && pwd -P >| /tmp/claude-6465-cwd"
+        );
+        assert_eq!(tool_command(&heredoc).as_deref(), Some("cat <<'EOF' > /dev/null\nx\nEOF\ncargo build"));
     }
 
     #[test]
