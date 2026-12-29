@@ -1,0 +1,471 @@
+//! The shared core limit of `loadgate slices watch`: split a number of
+//! cores across sibling slices by their smoothed recent use, and turn the
+//! shares into as few quota changes as keep the limit. Pure functions; the
+//! caller reads the slices and applies the changes.
+
+use super::{matches, Slice};
+use crate::config::AgentSlices;
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+/// The ceiling for `name`: the lowest `slice_max_cores` entry whose pattern
+/// matches it, else the shared limit.
+pub fn ceiling(settings: &AgentSlices, limit: f64, name: &str) -> f64 {
+    settings
+        .slice_max_cores
+        .iter()
+        .filter(|(pattern, _)| matches(pattern, name))
+        .map(|(_, cores)| *cores)
+        .fold(limit, f64::min)
+}
+
+/// Split `limit` cores across slices. `demands[i]` is what slice i asks for
+/// (None: unknown, as for a slice seen for the first time) and `ceilings[i]`
+/// its own cap. Every slice gets at least `min(min_cores, limit / n, its
+/// ceiling)`; the shares never add up to more than `limit`; cores nobody is
+/// asking for are spread over the slices that can still take them, so a busy
+/// slice is not held at its demand.
+pub fn allocate(limit: f64, min_cores: f64, demands: &[Option<f64>], ceilings: &[f64]) -> Vec<f64> {
+    let count = demands.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let floor = min_cores.min(limit / count as f64);
+    let caps: Vec<f64> = ceilings.iter().map(|cap| cap.min(limit).max(0.0)).collect();
+    let mut shares: Vec<f64> = caps.iter().map(|cap| floor.min(*cap)).collect();
+    let wants: Vec<f64> = demands
+        .iter()
+        .zip(&caps)
+        .map(|(demand, cap)| demand.unwrap_or(f64::INFINITY).min(*cap))
+        .collect();
+    // Fill toward each demand first, then toward each ceiling.
+    for targets in [wants, caps] {
+        loop {
+            let spare = limit - shares.iter().sum::<f64>();
+            let open: Vec<usize> = (0..count)
+                .filter(|&i| targets[i] - shares[i] > 1e-9)
+                .collect();
+            if spare <= 1e-9 || open.is_empty() {
+                break;
+            }
+            let each = spare / open.len() as f64;
+            for i in open {
+                shares[i] = (shares[i] + each).min(targets[i]);
+            }
+        }
+    }
+    shares
+}
+
+/// A quota changes only by at least this many cores, or this share of the
+/// current quota when that is larger, so small swings in use do not turn
+/// into a `systemctl` call every round.
+const STEP_CORES: f64 = 1.0;
+const STEP_FRACTION: f64 = 0.1;
+
+/// How much of each new reading goes into the smoothed use rate; the rest
+/// is the earlier smoothed rate. With rounds 3 s apart, a third gives a few
+/// rounds of memory.
+const SMOOTHING: f64 = 1.0 / 3.0;
+
+/// A share in cores as a quota: whole percents, rounded down, at least 1%.
+fn rounded(cores: f64) -> f64 {
+    (cores * 100.0).floor().max(1.0) / 100.0
+}
+
+/// Whether moving a quota from `current` to `next` is a big enough step.
+fn worth_changing(current: f64, next: f64) -> bool {
+    (next - current).abs() >= STEP_CORES.max(STEP_FRACTION * current) - 1e-9
+}
+
+/// Recent use, in cores, per slice: the rate since the last round, smoothed
+/// over earlier rounds so one busy or idle round does not move the quotas.
+#[derive(Debug, Default)]
+pub struct Meter {
+    last: BTreeMap<String, (u64, Instant, Option<f64>)>,
+}
+
+impl Meter {
+    pub fn sample(&mut self, slices: &[Slice], now: Instant) -> Vec<Option<f64>> {
+        let rates: Vec<Option<f64>> = slices
+            .iter()
+            .map(|slice| {
+                let usage = slice.usage_usec?;
+                let (before, then, smoothed) = self.last.get(&slice.name)?;
+                let seconds = now.duration_since(*then).as_secs_f64();
+                if seconds <= 0.0 {
+                    return *smoothed;
+                }
+                let rate = usage.saturating_sub(*before) as f64 / 1e6 / seconds;
+                Some(match smoothed {
+                    Some(earlier) => earlier + SMOOTHING * (rate - earlier),
+                    None => rate,
+                })
+            })
+            .collect();
+        self.last = slices
+            .iter()
+            .zip(&rates)
+            .filter_map(|(slice, rate)| Some((slice.name.clone(), (slice.usage_usec?, now, *rate))))
+            .collect();
+        rates
+    }
+}
+
+/// What a slice asks for: its recent use with room to grow by half and one
+/// core, so a slice that wants more reaches it within a few rounds.
+fn demand(rate: Option<f64>) -> Option<f64> {
+    rate.map(|cores| cores * 1.5 + 1.0)
+}
+
+/// The quota changes that keep the shared limit, decreases first, so that
+/// at no moment do the quotas add up to more than the limit. A quota moves
+/// only by a big enough step (see `STEP_CORES`), except that a slice with no
+/// quota or one above its ceiling is always set, and smaller decreases are
+/// made too, largest first, when an increase would otherwise take the sum
+/// over the limit.
+pub fn plan_limit(
+    settings: &AgentSlices,
+    limit: f64,
+    slices: &[Slice],
+    rates: &[Option<f64>],
+) -> Vec<(String, f64)> {
+    let demands: Vec<Option<f64>> = rates.iter().map(|rate| demand(*rate)).collect();
+    let ceilings: Vec<f64> = slices
+        .iter()
+        .map(|slice| ceiling(settings, limit, &slice.name))
+        .collect();
+    let targets: Vec<f64> = allocate(limit, settings.min_cores, &demands, &ceilings)
+        .into_iter()
+        .map(rounded)
+        .collect();
+    let mut next: Vec<Option<f64>> = slices
+        .iter()
+        .zip(&targets)
+        .zip(&ceilings)
+        .map(|((slice, target), cap)| match slice.quota_cores {
+            Some(current) if current <= cap + 0.005 && !worth_changing(current, *target) => None,
+            _ => Some(*target),
+        })
+        .collect();
+    let after = |next: &[Option<f64>]| -> f64 {
+        slices
+            .iter()
+            .zip(next)
+            .map(|(slice, planned)| planned.or(slice.quota_cores).unwrap_or(0.0))
+            .sum()
+    };
+    let mut held: Vec<usize> = (0..slices.len())
+        .filter(|&i| next[i].is_none() && slices[i].quota_cores.is_some_and(|c| c > targets[i]))
+        .collect();
+    held.sort_by(|&a, &b| {
+        let drop = |i: usize| slices[i].quota_cores.unwrap_or(0.0) - targets[i];
+        drop(b).total_cmp(&drop(a))
+    });
+    for i in held {
+        if after(&next) <= limit + 1e-9 {
+            break;
+        }
+        next[i] = Some(targets[i]);
+    }
+    let mut planned: Vec<(bool, String, f64)> = slices
+        .iter()
+        .zip(next)
+        .filter_map(|(slice, planned)| {
+            let cores = planned?;
+            if slice
+                .quota_cores
+                .is_some_and(|current| (current - cores).abs() < 0.005)
+            {
+                return None;
+            }
+            let increase = slice.quota_cores.is_none_or(|current| cores > current);
+            Some((increase, slice.name.clone(), cores))
+        })
+        .collect();
+    planned.sort_by_key(|(increase, _, _)| *increase);
+    planned
+        .into_iter()
+        .map(|(_, name, cores)| (name, cores))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn total(shares: &[f64]) -> f64 {
+        shares.iter().sum()
+    }
+
+    #[test]
+    fn allocation_never_exceeds_the_limit() {
+        let cases: Vec<(f64, Vec<Option<f64>>, Vec<f64>)> = vec![
+            (
+                12.0,
+                vec![Some(20.0), Some(20.0), Some(20.0)],
+                vec![8.0, 12.0, 12.0],
+            ),
+            (12.0, vec![None, None], vec![12.0, 12.0]),
+            (
+                12.0,
+                vec![Some(0.1), Some(0.1), Some(0.1)],
+                vec![12.0, 12.0, 12.0],
+            ),
+            (2.0, vec![Some(5.0); 5], vec![2.0; 5]),
+            (1.0, vec![None, Some(3.0), Some(0.0)], vec![1.0, 1.0, 1.0]),
+        ];
+        for (limit, demands, ceilings) in cases {
+            let shares = allocate(limit, 1.0, &demands, &ceilings);
+            assert!(total(&shares) <= limit + 1e-9, "{shares:?} over {limit}");
+            for (share, cap) in shares.iter().zip(&ceilings) {
+                assert!(*share <= cap + 1e-9, "{share} over its ceiling {cap}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_slice_keeps_its_minimum() {
+        let shares = allocate(12.0, 1.0, &[Some(30.0), Some(0.0), Some(30.0)], &[12.0; 3]);
+        assert!(
+            shares.iter().all(|share| *share >= 1.0 - 1e-9),
+            "{shares:?}"
+        );
+        // With more slices than the limit allows a whole core each, they split it.
+        let crowded = allocate(2.0, 1.0, &[Some(5.0); 4], &[2.0; 4]);
+        assert!(
+            crowded.iter().all(|share| (*share - 0.5).abs() < 1e-9),
+            "{crowded:?}"
+        );
+    }
+
+    #[test]
+    fn idle_cores_go_to_busy_slices_and_ceilings_hold() {
+        // A shared limit of 12 cores with one slice held to a ceiling of 8 inside it.
+        let shares = allocate(
+            12.0,
+            1.0,
+            &[Some(20.0), Some(1.0), Some(1.0)],
+            &[8.0, 12.0, 12.0],
+        );
+        assert!((shares[0] - 8.0).abs() < 1e-9, "{shares:?}");
+        assert!((total(&shares) - 12.0).abs() < 1e-9, "{shares:?}");
+        let busy_one = allocate(12.0, 1.0, &[Some(1.0), Some(30.0)], &[12.0, 12.0]);
+        assert!(busy_one[1] >= 10.0 - 1e-9, "{busy_one:?}");
+        assert!(allocate(12.0, 1.0, &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn a_new_slice_gets_a_fair_share_at_once() {
+        let shares = allocate(12.0, 1.0, &[Some(30.0), None], &[12.0, 12.0]);
+        assert!(
+            (shares[0] - 6.0).abs() < 1e-9 && (shares[1] - 6.0).abs() < 1e-9,
+            "{shares:?}"
+        );
+    }
+
+    #[test]
+    fn ceilings_take_the_lowest_matching_pattern() {
+        let mut settings = AgentSlices::default();
+        settings.slice_max_cores.insert("agents.slice".into(), 8.0);
+        settings.slice_max_cores.insert("agent*".into(), 10.0);
+        assert_eq!(ceiling(&settings, 12.0, "agents.slice"), 8.0);
+        assert_eq!(ceiling(&settings, 12.0, "agentx.slice"), 10.0);
+        assert_eq!(ceiling(&settings, 12.0, "other.slice"), 12.0);
+        assert_eq!(ceiling(&settings, 6.0, "agents.slice"), 6.0);
+    }
+
+    #[test]
+    fn quotas_move_only_by_a_big_enough_step() {
+        assert_eq!(rounded(7.999), 7.99);
+        assert_eq!(rounded(0.001), 0.01);
+        assert!(!worth_changing(4.0, 4.9));
+        assert!(!worth_changing(4.0, 3.1));
+        assert!(worth_changing(4.0, 5.0));
+        assert!(worth_changing(4.0, 3.0));
+        // Above ten cores the step is a tenth of the quota.
+        assert!(!worth_changing(15.0, 16.4));
+        assert!(worth_changing(15.0, 16.5));
+    }
+
+    #[test]
+    fn meter_reports_cores_since_the_last_round() {
+        let slice = |usage| Slice {
+            name: "a.slice".into(),
+            weight: Some(20),
+            quota_cores: None,
+            usage_usec: Some(usage),
+        };
+        let mut meter = Meter::default();
+        let start = Instant::now();
+        assert_eq!(meter.sample(&[slice(0)], start), vec![None]);
+        let rates = meter.sample(&[slice(4_000_000)], start + Duration::from_secs(2));
+        assert!((rates[0].unwrap() - 2.0).abs() < 1e-9, "{rates:?}");
+    }
+
+    #[test]
+    fn meter_smooths_a_single_busy_round() {
+        let slice = |usage| Slice {
+            name: "a.slice".into(),
+            weight: Some(20),
+            quota_cores: None,
+            usage_usec: Some(usage),
+        };
+        let mut meter = Meter::default();
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        meter.sample(&[slice(0)], start);
+        meter.sample(&[slice(1_000_000)], start + second);
+        // One round at 7 cores after a round at 1 core moves the rate by a third.
+        let rates = meter.sample(&[slice(8_000_000)], start + second * 2);
+        assert!((rates[0].unwrap() - 3.0).abs() < 1e-9, "{rates:?}");
+    }
+
+    fn quota_slice(name: &str, quota: Option<f64>) -> Slice {
+        Slice {
+            name: name.into(),
+            weight: Some(20),
+            quota_cores: quota,
+            usage_usec: Some(0),
+        }
+    }
+
+    #[test]
+    fn small_moves_are_left_alone_and_new_slices_are_set() {
+        let settings = AgentSlices::default();
+        // Targets near 5.5 and 6.5 against quotas of 6 each: under a core, so no call.
+        let slices = [
+            quota_slice("a.slice", Some(6.0)),
+            quota_slice("b.slice", Some(6.0)),
+        ];
+        let plan = plan_limit(&settings, 12.0, &slices, &[Some(3.0), Some(30.0)]);
+        assert!(plan.is_empty(), "{plan:?}");
+        let fresh = [
+            quota_slice("a.slice", Some(6.0)),
+            quota_slice("c.slice", None),
+        ];
+        let plan = plan_limit(&settings, 12.0, &fresh, &[Some(3.0), None]);
+        assert!(plan.iter().any(|(name, _)| name == "c.slice"), "{plan:?}");
+    }
+
+    #[test]
+    fn a_big_increase_makes_room_with_small_decreases_first() {
+        let settings = AgentSlices::default();
+        // a wants all it can get; b and c each drop under a core, which alone
+        // would be left alone, but a's increase needs the room.
+        let slices = [
+            quota_slice("a.slice", Some(4.0)),
+            quota_slice("b.slice", Some(4.0)),
+            quota_slice("c.slice", Some(4.0)),
+        ];
+        let rates = [Some(30.0), Some(1.6), Some(1.6)];
+        let plan = plan_limit(&settings, 12.0, &slices, &rates);
+        let mut quotas: BTreeMap<String, f64> =
+            slices.iter().map(|s| (s.name.clone(), 4.0)).collect();
+        for (name, cores) in &plan {
+            quotas.insert(name.clone(), *cores);
+            assert!(quotas.values().sum::<f64>() <= 12.0 + 1e-9, "{plan:?}");
+        }
+        assert!(quotas["a.slice"] >= 5.0, "{plan:?}");
+    }
+
+    #[test]
+    fn noisy_use_settles_without_a_call_every_round() {
+        let mut settings = AgentSlices::default();
+        settings.slice_max_cores.insert("agents.slice".into(), 8.0);
+        let names = ["agents.slice", "ide_a.slice", "ide_d.slice"];
+        let mut quotas = [None::<f64>; 3];
+        let mut usage = [0u64; 3];
+        let mut meter = Meter::default();
+        let start = Instant::now();
+        let mut seed: u64 = 7;
+        let mut calls = 0;
+        let rounds = 200;
+        for round in 0..rounds {
+            // Two busy slices whose wish moves between 3 and 11 cores at random.
+            for (i, used) in usage.iter_mut().enumerate() {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let wish = if i == 0 {
+                    0.3
+                } else {
+                    0.5 + (seed >> 33) as f64 / (1u64 << 31) as f64 * 8.0
+                };
+                let got = quotas[i].map_or(wish, |quota: f64| wish.min(quota));
+                *used += (got * 3e6) as u64;
+            }
+            let slices: Vec<Slice> = (0..3)
+                .map(|i| Slice {
+                    name: names[i].into(),
+                    weight: Some(20),
+                    quota_cores: quotas[i],
+                    usage_usec: Some(usage[i]),
+                })
+                .collect();
+            let rates = meter.sample(&slices, start + Duration::from_secs(3 * round));
+            for (name, cores) in plan_limit(&settings, 12.0, &slices, &rates) {
+                let i = names.iter().position(|n| *n == name).unwrap();
+                quotas[i] = Some(cores);
+                calls += 1;
+                let sum: f64 = quotas.iter().map(|q| q.unwrap_or(0.0)).sum();
+                assert!(sum <= 12.0 + 1e-9, "round {round}: {quotas:?}");
+            }
+        }
+        assert!(quotas[0].unwrap() <= 8.0);
+        // Undamped, this made more than one call a round; now far fewer.
+        assert!(calls < rounds / 4, "{calls} calls in {rounds} rounds");
+    }
+
+    #[test]
+    fn plan_applies_decreases_before_increases_and_respects_ceilings() {
+        let mut settings = AgentSlices::default();
+        settings.slice_max_cores.insert("agents.slice".into(), 8.0);
+        let slice = |name: &str, quota: Option<f64>| Slice {
+            name: name.into(),
+            weight: Some(20),
+            quota_cores: quota,
+            usage_usec: Some(0),
+        };
+        // Quotas set earlier add up to 20 cores, above the 12-core limit.
+        let slices = [
+            slice("agents.slice", Some(8.0)),
+            slice("ide_a.slice", Some(4.0)),
+            slice("ide_d.slice", Some(8.0)),
+        ];
+        let plan = plan_limit(
+            &settings,
+            12.0,
+            &slices,
+            &[Some(0.2), Some(10.0), Some(0.2)],
+        );
+        let before = |name: &str| {
+            slices
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap()
+                .quota_cores
+                .unwrap()
+        };
+        let increases: Vec<bool> = plan
+            .iter()
+            .map(|(name, cores)| *cores > before(name))
+            .collect();
+        assert!(
+            increases.windows(2).all(|pair| pair[0] <= pair[1]),
+            "an increase came before a decrease: {plan:?}"
+        );
+        let mut quotas: BTreeMap<String, f64> = slices
+            .iter()
+            .map(|s| (s.name.clone(), before(&s.name)))
+            .collect();
+        quotas.extend(plan.iter().cloned());
+        assert!(quotas.values().sum::<f64>() <= 12.0 + 1e-9, "{quotas:?}");
+        assert!(quotas["agents.slice"] <= 8.0);
+        assert!(
+            quotas["ide_a.slice"] > 4.0,
+            "the busy slice should grow: {quotas:?}"
+        );
+    }
+}

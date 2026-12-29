@@ -122,7 +122,7 @@ concepts:
     name: "Local limits"
     summary: The capped runner, the systemd agents.slice backstop, and the slice watcher that keeps the low CPU weight and a shared core limit on agent slices of any name; they limit CPU taken by agent commands regardless of the gate.
     reason: These act on the machine through systemd and do not depend on the ledger or gate decisions.
-    paths: ["src/capped.rs", "src/backstop.rs", "src/slices.rs"]
+    paths: ["src/capped.rs", "src/backstop.rs", "src/slices.rs", "src/slices/limit.rs"]
   - id: "config"
     name: "Configuration"
     summary: Loads the user configuration file (thresholds, offload command, ledger paths); a missing file means defaults.

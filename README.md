@@ -302,7 +302,8 @@ loadgate slices             # matching slices, their weight and quota
 
 The watcher sets `CPUWeight` (default 20) on each matching slice within
 3 seconds of it appearing. When `max_cores` is set, it also splits that
-many cores across the slices every round by their recent use. Every slice
+many cores across the slices by their smoothed recent use, and changes a
+quota only when it moves by at least a core (or a tenth). Every slice
 keeps at least `min_cores` (default 1), and the quotas never add up to
 more than the limit. A quota on each slice alone could not do this,
 because sibling slices do not share one. `docs/design.md`, "Agent slices",
