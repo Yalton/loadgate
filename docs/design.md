@@ -410,10 +410,15 @@ that creates the slices to name them under it.
 So the watcher is a small controller. Each round it does the following:
 
 1. It reads each matching slice's CPU use since the last round
-   (`cpu.stat`).
-2. It splits `max_cores` across the slices: each gets its recent use plus
+   (`cpu.stat`) and smooths it: the new reading counts for a third, the
+   earlier smoothed rate for the rest.
+2. It splits `max_cores` across the slices: each gets its smoothed use plus
    half again and one core, and the rest is spread over the busy ones.
-3. It sets each share as a runtime `CPUQuota`.
+3. It sets a share as a runtime `CPUQuota` only when it differs from the
+   current quota by at least one core, or a tenth of the quota when that is
+   larger. Without this step and the smoothing, the quotas of two busy
+   slices moved by several cores almost every round, with a `systemctl`
+   call each time.
 
 The controller keeps these guarantees:
 
@@ -423,7 +428,10 @@ The controller keeps these guarantees:
 - A slice that matches an entry in `slice_max_cores` never gets more than
   that entry.
 - A slice seen for the first time gets a fair share at once.
-- Decreases are applied before increases.
+- Decreases are applied before increases. A slice with no quota, or one
+  above its ceiling, is always set. A decrease smaller than the step is
+  made anyway, largest first, when an increase would otherwise take the
+  sum over the limit.
 - When the watcher stops, the last quotas stay in force, and they still
   add up to no more than the limit. A slice created while it is stopped
   has no quota until it runs again (`Restart=always`).
