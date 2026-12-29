@@ -217,11 +217,33 @@ fn shell_refuses_a_build_when_memory_is_short_and_names_the_pool() {
     assert!(stderr.contains("loadgate: waiting for memory"), "{stderr}");
     assert!(stderr.contains("build not started: memory is low"), "{stderr}");
     assert!(stderr.contains("GB free"), "{stderr}");
-    assert!(stderr.contains("pool run -- touch ran && cargo build --release"), "{stderr}");
+    assert!(stderr.contains("pool run -- sh -c 'touch ran && cargo build --release'"), "{stderr}");
     assert!(!state.join("ran").exists(), "a refused build must not run");
     // Codex and OpenCode reach the same check through `loadgate metered`.
     let metered = loadgate_with_config(&state, &["metered", "cargo test"]);
     assert_eq!(metered.status.code(), Some(75));
+    std::fs::remove_dir_all(&state).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_absolute_path_to_a_repository_script_meets_its_build_signature() {
+    use std::os::unix::fs::PermissionsExt;
+    let state = scratch("signature");
+    hungry_builds_config(&state, 0.3);
+    let config = state.join("config").join("loadgate").join("config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("{text}signatures = [\"tools/validate\"]\n")).unwrap();
+    std::fs::create_dir_all(state.join(".git")).unwrap();
+    std::fs::create_dir_all(state.join("tools")).unwrap();
+    let script = state.join("tools").join("validate");
+    std::fs::write(&script, "#!/bin/sh\ntouch ran\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let output = loadgate_with_config(&state, &["metered", script.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(75), "{stderr}");
+    assert!(stderr.contains("build not started: memory is low"), "{stderr}");
+    assert!(!state.join("ran").exists(), "a refused build must not run");
     std::fs::remove_dir_all(&state).unwrap();
 }
 

@@ -403,6 +403,18 @@ impl Config {
         let defaults = Config::defaults(cores);
         let builds = raw.builds.unwrap_or_default().resolve()?;
         let mut agent_slices = raw.agent_slices.unwrap_or_default().resolve()?;
+        // The builds slice gets a memory limit and takes moved builds; an
+        // agent slice under it would put the agents under that limit.
+        if let Some(pattern) = agent_slices
+            .patterns
+            .iter()
+            .find(|pattern| builds.enabled() && crate::slices::matches(pattern, &builds.slice))
+        {
+            return Err(format!(
+                "builds.slice '{}' matches the agent slice pattern '{pattern}'; give the builds a slice of their own",
+                builds.slice
+            ));
+        }
         agent_slices.builds_slice = builds.enabled().then(|| builds.slice.clone());
         Ok(Config {
             load_threshold: raw.load_threshold.unwrap_or(defaults.load_threshold),
@@ -637,6 +649,8 @@ min_cores = 0.5
             "[builds]\nslice = \"a-b.slice\"\n",
             "[builds]\nslice = \"builds\"\n",
             "[builds]\nmemory_maximum = 3\n",
+            "[agent_slices]\npatterns = [\"agents.slice\"]\n[builds]\nmemory_max_gb = 30\nslice = \"agents.slice\"\n",
+            "[agent_slices]\npatterns = [\"agent_*.slice\"]\n[builds]\nmemory_max_gb = 30\nslice = \"agent_builds.slice\"\n",
         ] {
             assert!(Config::from_toml(bad, 16).is_err(), "accepted {bad}");
         }

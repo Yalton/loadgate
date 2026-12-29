@@ -617,6 +617,21 @@ The `[builds]` table switches it on (`memory_max_gb` set). Then:
   `agent_slices.max_cores`, so moving builds there does not take them out
   of the CPU limit. When the slice does not exist yet, the meter starts it
   empty (`systemctl --user start`), so the watcher sees it at once.
+- **Checking the limit took effect.** systemd accepts `MemoryMax` even
+  when the user manager has no memory controller (it is not listed in
+  `cgroup.controllers` of the user manager's cgroup, because it was not
+  delegated). Then the slice has no `memory.max` file and nothing limits
+  the builds. So the meter and the watcher read `memory.max` back after
+  setting it. When it is missing or shows another value, the meter says
+  `running this build outside the builds slice: the builds slice has no
+  memory limit` and runs the build as before, and the watcher logs the
+  change as failed. To fix it, delegate the memory controller to the user
+  manager (systemd does by default; check
+  `cat /sys/fs/cgroup/user.slice/user-$UID.slice/user@$UID.service/cgroup.controllers`).
+- **The slice must be its own.** `builds.slice` may not match any of
+  `agent_slices.patterns`: the limit would then hold the agents' own
+  servers, and the watcher would treat builds there as already placed. The
+  configuration is refused with a message naming the pattern.
 - **When the limit stops a build.** The scope runs without `--collect`, so
   a scope the kernel stopped for memory stays as a failed unit with result
   `oom-kill`. While the build runs, the meter samples the scope's

@@ -84,6 +84,23 @@ pub fn assignments(dir: Option<&Path>, builds: &Builds) -> Vec<String> {
         .collect()
 }
 
+/// Why the kernel does not show the memory limit on `dir`, after systemd
+/// accepted it; None when memory.max reads the configured value. systemd
+/// takes MemoryMax even where the user manager has no memory controller,
+/// and then nothing enforces it, so success is read back from the cgroup.
+pub fn limit_missing(dir: &Path, builds: &Builds) -> Option<String> {
+    let wanted = builds.memory_max_gb.map(bytes);
+    let file = dir.join("memory.max");
+    match std::fs::read_to_string(&file) {
+        Ok(text) if read_limit(&text) == Some(wanted) => None,
+        Ok(text) => Some(format!("{} reads {} after setting MemoryMax", file.display(), text.trim())),
+        Err(_) => Some(format!(
+            "{} does not exist, so no memory limit applies; the systemd user manager has no memory controller (see docs/design.md section \"Builds slice\")",
+            file.display()
+        )),
+    }
+}
+
 fn systemctl(args: &[&str]) -> Result<(), String> {
     let output = Command::new("systemctl")
         .arg("--user")
@@ -121,8 +138,11 @@ pub fn keep_slice(builds: &Builds) -> Option<String> {
         return None;
     }
     Some(match set_properties(&builds.slice, &changes) {
-        Ok(()) => format!("{}: {}", builds.slice, changes.join(" ")),
         Err(err) => format!("{}: {} failed: {err}", builds.slice, changes.join(" ")),
+        Ok(()) => match limit_missing(&dir, builds) {
+            None => format!("{}: {}", builds.slice, changes.join(" ")),
+            Some(missing) => format!("{}: {} failed: {missing}", builds.slice, changes.join(" ")),
+        },
     })
 }
 
@@ -212,7 +232,10 @@ impl Host for Linux {
             // build: `loadgate reserve` waits for its quota there.
             systemctl(&["start", &builds.slice])?;
         }
-        Ok(())
+        match limit_missing(&dir, builds) {
+            None => Ok(()),
+            Some(missing) => Err(format!("the builds slice has no memory limit: {missing}")),
+        }
     }
 
     fn spawn(&self, builds: &Builds, program: &[OsString], properties: &[String]) -> Result<Scoped, String> {
@@ -644,6 +667,21 @@ mod tests {
         std::fs::write(dir.join("memory.high"), "max\n").unwrap();
         let unlimited = Builds { swap_max_gb: None, ..builds };
         assert_eq!(assignments(Some(&dir), &unlimited), ["MemorySwapMax=infinity"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn builds_host_reports_a_limit_the_kernel_does_not_show() {
+        let builds = Builds { memory_max_gb: Some(30.0), ..Builds::default() };
+        let dir = std::env::temp_dir().join(format!("loadgate-builds-limit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // No memory controller: systemd took MemoryMax, but there is no file.
+        let missing = limit_missing(&dir, &builds).expect("a missing memory.max is a failure");
+        assert!(missing.contains("does not exist") && missing.contains("memory controller"), "{missing}");
+        std::fs::write(dir.join("memory.max"), "max\n").unwrap();
+        assert!(limit_missing(&dir, &builds).unwrap().contains("reads max"));
+        std::fs::write(dir.join("memory.max"), "32212254720\n").unwrap();
+        assert_eq!(limit_missing(&dir, &builds), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
