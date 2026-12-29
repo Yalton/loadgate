@@ -796,8 +796,9 @@ A heavy test or lint run does not have to use this machine when a free host
 could run it from a copy of the working tree. The `[offload]` table says how
 to find one; loadgate itself knows nothing about the pool behind it.
 
-This is record-only so far: `mode = "record"` writes down what would have
-been sent and runs every command here as before. It is off by default.
+It is off by default. `mode = "record"` writes down what would have been
+sent and runs every command here as before. `mode = "send"` also sends, but
+only from the repositories in `projects`; the others are still recorded.
 
 A command is looked at when one of its parts is on the `commands` list and
 the working tree holds the `marker` file, which means the repository is set
@@ -813,16 +814,39 @@ up for offloading. Each such part would be sent only when all of this holds:
   directory, a job count) are left out rather than holding it here, and a
   program from `program_directories` counts by its name.
 - It is expected to take `min_cpu_seconds`: the median of its kept runs, or
-  the seed and repository lists while there are fewer than three.
+  the repository's `heavy` list while there are fewer than three. The
+  compiled-in list does not count: a small filtered test would be sent on
+  its word.
 - No untracked file, other than ignored ones, has a name that looks like a
   secret (`secret_files`): a copy of the tree would take it along.
 - `extra_command` exits 0. Its answer is used again for
   `extra_cache_seconds`, by all sessions.
 - `free_command` exits 0 and prints the host as its last word.
 
-`LOADGATE=local` always keeps a command here. The look happens beside the
-running command and never delays it. Decisions go to `offload.log` in the
+`LOADGATE=local` always keeps a command here. In record mode the look
+happens beside the running command and never delays it. Decisions go to `offload.log` in the
 state directory with what the command really cost.
+
+To send a part, the meter puts `loadgate offload send -- ` in front of just
+that part of the command text, so pipes, redirections and the parts around
+it stay here. The sender asks for a free host at that moment, never waits
+for one, and runs the offload `command` with the part's words after it:
+
+- One line on standard error says which host runs it and how to force a
+  local run. Output is passed on as it comes. Whether standard error stays
+  apart depends on the offload command; assume it is mixed into standard
+  output.
+- The exit status is the command's own. When it is one of `failure_codes`
+  and a line of error output starts with `failure_prefix`, the pool failed:
+  the sender says so and runs the part here from the start, as a build in
+  the builds slice when it is one.
+- Signals are passed on, and the offload command gets a TERM when the sender
+  dies in any other way (on Linux), so a time limit of the agent's tool does
+  not leave a run behind.
+- `offload_prefix` in the repository's `.loadgate.toml` goes in front of the
+  words, for a script that prepares the other host; a path in it is taken
+  from the top of the tree.
+- A command with a part that ran elsewhere teaches the ledger nothing.
 
 `loadgate offload [report]` lists what would have been sent, marks the picks
 that turned out to be light, and counts why the others stayed. `loadgate
@@ -879,7 +903,11 @@ processes      = ["cargo", "rustc", "dotnet build", "dotnet MSBuild.dll", "..."]
 never_move     = ["rust-analyzer", "godot", "steam", "..."]                       # default: config.rs DEFAULT_NEVER_MOVE
 
 [offload]                        # see "Offload"
-mode           = "off"           # or "record"
+mode           = "off"           # or "record", or "send"
+# projects       = ["my-app"]    # send only from these (main directory names); none: record only
+# command        = "pool run --host {host} --"   # needed to send
+failure_codes  = [69, 70, 75]    # with a line starting with failure_prefix: the pool failed
+# failure_prefix = "pool run:"
 # marker         = "pool.toml"   # a repository with this file is set up; needed
 # free_command   = "..."         # exits 0 and prints a free host as its last word; needed
 # extra_command  = "..."         # must exit 0 as well

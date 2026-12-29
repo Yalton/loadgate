@@ -27,6 +27,9 @@ struct RawRules {
     heavy: Vec<String>,
     #[serde(default)]
     light: Vec<String>,
+    /// Goes in front of every command sent to another host.
+    #[serde(default)]
+    offload_prefix: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -63,6 +66,9 @@ pub struct Rules {
     pub seed_heavy: Vec<String>,
     pub repository_heavy: Vec<String>,
     pub repository_light: Vec<String>,
+    /// Words in front of every command sent to another host, for example a
+    /// script that prepares it.
+    pub offload_prefix: Vec<String>,
 }
 
 /// Signatures are compared with single spaces between words.
@@ -93,6 +99,7 @@ impl Rules {
         Ok(Rules {
             repository_heavy: normalise(raw.heavy),
             repository_light: normalise(raw.light),
+            offload_prefix: raw.offload_prefix.split_whitespace().map(str::to_string).collect(),
             ..Rules::seeds()
         })
     }

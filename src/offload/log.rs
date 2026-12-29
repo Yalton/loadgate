@@ -125,7 +125,7 @@ fn render(lines: &[Line], min_cpu: f64) -> String {
     let mut out = String::new();
     let sent: Vec<&Line> = lines.iter().filter(|line| line.send).collect();
     let wrong = sent.iter().filter(|line| line.cpu < min_cpu).count();
-    let total: f64 = sent.iter().map(|line| line.cpu).sum();
+    let total = sent.iter().fold(0.0, |sum, line| sum + line.cpu);
     out.push_str(&format!(
         "{} check commands in repositories set up for offloading; {} would have been sent ({:.1} CPU hours), {} of them light (under {:.0} CPU s, marked !); + marks a cost shared with other parts of the command\n\n",
         lines.len(),
@@ -265,6 +265,7 @@ mod tests {
             signature: "cargo test".to_string(),
             dir: "/nowhere".into(),
             alone: true,
+            place: None,
             verdict: Ok("listed as heavy".to_string()),
         };
         let cost = Cost { t: 0.0, wall: 1.0, cpu: 1.0, status: 0 };
