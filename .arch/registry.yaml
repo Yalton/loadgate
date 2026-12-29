@@ -115,14 +115,14 @@ concepts:
     paths: ["src/signature.rs"]
   - id: "ledger"
     name: "Ledger and meter"
-    summary: Records CPU cost per run (meter), folds the measurements into a per-signature ledger, reports CPU use over a time window from the raw log, and supplies seed and repository classes for commands not yet measured.
+    summary: Records CPU cost and peak memory per run (meter), folds the measurements into a per-signature ledger, reports CPU use over a time window from the raw log, and supplies seed and repository classes for commands not yet measured.
     reason: Measurement, storage and seed classes together form the single source of what a command costs; the gate only reads it.
     paths: ["src/ledger.rs", "src/ledger/report.rs", "src/meter.rs", "src/seed.rs", "src/seeds.toml"]
   - id: "local-limits"
     name: "Local limits"
-    summary: The capped runner, the systemd agents.slice backstop, the slice watcher that keeps the low CPU weight and a shared core limit on agent slices of any name, and reserved runs that hold a fixed share of that limit; they limit CPU taken by agent commands regardless of the gate.
+    summary: The capped runner, the systemd agents.slice backstop, the slice watcher that keeps the low CPU weight and a shared core limit on agent slices of any name, reserved runs that hold a fixed share of that limit, and the builds slice that puts every metered build under one memory limit after a free-memory check; they limit CPU and memory taken by agent commands regardless of the gate.
     reason: These act on the machine through systemd and do not depend on the ledger or gate decisions.
-    paths: ["src/capped.rs", "src/backstop.rs", "src/slices.rs", "src/slices/limit.rs", "src/slices/reservation.rs", "src/slices/reserve.rs"]
+    paths: ["src/capped.rs", "src/backstop.rs", "src/slices.rs", "src/slices/limit.rs", "src/slices/reservation.rs", "src/slices/reserve.rs", "src/slices/builds.rs", "src/slices/builds/**"]
   - id: "config"
     name: "Configuration"
     summary: Loads the user configuration file (thresholds, offload command, ledger paths); a missing file means defaults.

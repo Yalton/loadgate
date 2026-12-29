@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+pub mod builds;
 mod limit;
 pub mod reservation;
 pub mod reserve;
@@ -196,11 +197,13 @@ pub fn is_reserve_slice(settings: &AgentSlices, name: &str) -> bool {
     matches(&reserve_pattern(settings), name)
 }
 
-/// Every slice the watcher keeps: those matching the patterns, and the
-/// slices of reserved runs.
+/// Every slice the watcher keeps: those matching the patterns, the slices
+/// of reserved runs, and the builds slice, so builds keep the low weight and
+/// stay inside the shared limit.
 pub fn scan_watched(dir: &Path, settings: &AgentSlices) -> Result<Vec<Slice>, Error> {
     let mut patterns = settings.patterns.clone();
     patterns.push(reserve_pattern(settings));
+    patterns.extend(settings.builds_slice.clone());
     scan(dir, &patterns)
 }
 
@@ -458,6 +461,9 @@ fn watch(interval: Duration) -> Result<bool, Error> {
         match load_settings() {
             Ok(fresh) => settings = fresh,
             Err(err) => eprintln!("keeping the last good configuration: {err}"),
+        }
+        if let Some(kept) = Config::load().ok().and_then(|config| builds::keep_slice(&config.builds)) {
+            println!("{kept}");
         }
         let reserved = state.as_deref().and_then(|state| reservation::live(state, crate::ledger::now()));
         let mut answer = Answer::default();

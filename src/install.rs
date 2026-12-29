@@ -67,6 +67,12 @@ capped_cores = 4
 # cpu_weight = 20
 # max_cores = 12        # all matching slices together; unset: no limit
 # min_cores = 1
+
+# One memory limit for all builds the meter starts; unset memory_max_gb: off.
+# [builds]
+# memory_max_gb = 30    # hard limit for all builds together
+# memory_high_gb = 24   # the kernel slows builds from here
+# swap_max_gb = 2
 "#;
 
 pub fn text(exe: &Path, link_exists: bool, config_path: Option<&Path>) -> String {

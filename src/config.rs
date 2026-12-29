@@ -23,6 +23,127 @@ pub struct Config {
     pub capped_cores: u32,
     /// The `[agent_slices]` table: what `loadgate slices` applies.
     pub agent_slices: AgentSlices,
+    /// The `[builds]` table: the memory limit for build commands.
+    pub builds: Builds,
+}
+
+/// One systemd slice that every build command started through the meter
+/// runs in, with a memory limit for all of them together, and the check
+/// made before a build starts. See docs/design.md section "Builds slice".
+/// Sizes are in GB as systemd counts them (1 GB = 1024^3 bytes).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Builds {
+    /// Slice unit name, directly under the user manager.
+    pub slice: String,
+    /// Hard limit for all builds together (MemoryMax). None: the feature is
+    /// off, builds run where they are started and nothing is checked.
+    pub memory_max_gb: Option<f64>,
+    /// Where the kernel starts slowing the builds down (MemoryHigh).
+    pub memory_high_gb: Option<f64>,
+    /// Swap the builds may use together (MemorySwapMax). None: no limit.
+    pub swap_max_gb: Option<f64>,
+    /// A build starts at once with at least this much memory available.
+    pub start_free_gb: f64,
+    /// A build is refused, after waiting, with less than this available.
+    pub refuse_free_gb: f64,
+    /// Memory pressure (`some avg10` of /proc/pressure/memory, percent) above
+    /// which a build waits even with enough memory available.
+    pub pressure_limit: f64,
+    /// Longest a build waits for memory before it starts or is refused.
+    pub wait_seconds: f64,
+    /// How often memory is checked while a build waits.
+    pub check_seconds: f64,
+    /// Build signatures besides the compiled-in list in seeds.toml.
+    pub signatures: Vec<String>,
+}
+
+impl Builds {
+    pub fn enabled(&self) -> bool {
+        self.memory_max_gb.is_some()
+    }
+}
+
+impl Default for Builds {
+    fn default() -> Builds {
+        Builds {
+            slice: "builds.slice".to_string(),
+            memory_max_gb: None,
+            memory_high_gb: None,
+            swap_max_gb: None,
+            start_free_gb: 16.0,
+            refuse_free_gb: 8.0,
+            pressure_limit: 10.0,
+            wait_seconds: 120.0,
+            check_seconds: 5.0,
+            signatures: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBuilds {
+    slice: Option<String>,
+    memory_max_gb: Option<f64>,
+    memory_high_gb: Option<f64>,
+    swap_max_gb: Option<f64>,
+    start_free_gb: Option<f64>,
+    refuse_free_gb: Option<f64>,
+    pressure_limit: Option<f64>,
+    wait_seconds: Option<f64>,
+    check_seconds: Option<f64>,
+    signatures: Option<Vec<String>>,
+}
+
+impl RawBuilds {
+    fn resolve(self) -> Result<Builds, String> {
+        let defaults = Builds::default();
+        let at_least = |name: &str, value: f64, least: f64| {
+            if value.is_finite() && value >= least {
+                Ok(value)
+            } else {
+                Err(format!("builds.{name} must be a number of at least {least}, not {value}"))
+            }
+        };
+        let size = |name: &str, value: Option<f64>| value.map(|value| at_least(name, value, 0.0)).transpose();
+        let memory_max_gb = size("memory_max_gb", self.memory_max_gb)?;
+        let memory_high_gb = size("memory_high_gb", self.memory_high_gb)?;
+        let swap_max_gb = size("swap_max_gb", self.swap_max_gb)?;
+        if let (Some(high), Some(max)) = (memory_high_gb, memory_max_gb) {
+            if high > max {
+                return Err(format!("builds.memory_high_gb ({high}) must not be above builds.memory_max_gb ({max})"));
+            }
+        }
+        if memory_max_gb == Some(0.0) {
+            return Err("builds.memory_max_gb must be above 0; leave it out to switch the builds slice off".to_string());
+        }
+        let start_free_gb = at_least("start_free_gb", self.start_free_gb.unwrap_or(defaults.start_free_gb), 0.0)?;
+        let refuse_free_gb = at_least("refuse_free_gb", self.refuse_free_gb.unwrap_or(defaults.refuse_free_gb), 0.0)?;
+        if refuse_free_gb > start_free_gb {
+            return Err(format!(
+                "builds.refuse_free_gb ({refuse_free_gb}) must not be above builds.start_free_gb ({start_free_gb})"
+            ));
+        }
+        let slice = self.slice.unwrap_or(defaults.slice);
+        let stem = slice.strip_suffix(".slice").unwrap_or("");
+        if stem.is_empty() || !stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err(format!(
+                "builds.slice must be letters, digits and underscores ending in .slice, not '{slice}'"
+            ));
+        }
+        Ok(Builds {
+            slice,
+            memory_max_gb,
+            memory_high_gb,
+            swap_max_gb,
+            start_free_gb,
+            refuse_free_gb,
+            pressure_limit: at_least("pressure_limit", self.pressure_limit.unwrap_or(defaults.pressure_limit), 0.0)?,
+            wait_seconds: at_least("wait_seconds", self.wait_seconds.unwrap_or(defaults.wait_seconds), 0.0)?,
+            check_seconds: at_least("check_seconds", self.check_seconds.unwrap_or(defaults.check_seconds), 0.1)?,
+            signatures: self.signatures.unwrap_or_default(),
+        })
+    }
 }
 
 /// Systemd user slices that hold agent sessions, whatever started them, and
@@ -51,6 +172,10 @@ pub struct AgentSlices {
     /// knows whatever the patterns say. Underscores only: a dash would nest
     /// the slice under another one.
     pub reserve_slice_prefix: String,
+    /// The builds slice when `[builds]` is on: the watcher keeps it like an
+    /// agent slice, so builds stay inside the weight and the shared limit.
+    /// Set from the `[builds]` table, not a key of `[agent_slices]`.
+    pub builds_slice: Option<String>,
 }
 
 impl AgentSlices {
@@ -72,6 +197,7 @@ impl Default for AgentSlices {
             reserve_max_cores: None,
             reserve_max_minutes: 15.0,
             reserve_slice_prefix: "loadgate_reserve".to_string(),
+            builds_slice: None,
         }
     }
 }
@@ -134,6 +260,7 @@ impl RawAgentSlices {
             reserve_max_cores,
             reserve_max_minutes,
             reserve_slice_prefix,
+            builds_slice: None,
         })
     }
 }
@@ -148,6 +275,7 @@ struct RawConfig {
     offload_command: Option<String>,
     capped_cores: Option<u32>,
     agent_slices: Option<RawAgentSlices>,
+    builds: Option<RawBuilds>,
 }
 
 #[derive(Debug)]
@@ -178,6 +306,7 @@ impl Config {
             offload_command: None,
             capped_cores: 4,
             agent_slices: AgentSlices::default(),
+            builds: Builds::default(),
         }
     }
 
@@ -185,6 +314,9 @@ impl Config {
     pub fn from_toml(text: &str, cores: usize) -> Result<Config, String> {
         let raw: RawConfig = toml::from_str(text).map_err(|err| err.to_string())?;
         let defaults = Config::defaults(cores);
+        let builds = raw.builds.unwrap_or_default().resolve()?;
+        let mut agent_slices = raw.agent_slices.unwrap_or_default().resolve()?;
+        agent_slices.builds_slice = builds.enabled().then(|| builds.slice.clone());
         Ok(Config {
             load_threshold: raw.load_threshold.unwrap_or(defaults.load_threshold),
             heavy_cpu_seconds: raw.heavy_cpu_seconds.unwrap_or(defaults.heavy_cpu_seconds),
@@ -195,7 +327,8 @@ impl Config {
                 .map(|command| command.trim().to_string())
                 .filter(|command| !command.is_empty()),
             capped_cores: raw.capped_cores.unwrap_or(defaults.capped_cores),
-            agent_slices: raw.agent_slices.unwrap_or_default().resolve()?,
+            agent_slices,
+            builds,
         })
     }
 
@@ -376,6 +509,47 @@ min_cores = 0.5
         assert_eq!(slices.reserve_ceiling(), Some(6.0), "never above the shared limit");
         assert_eq!(slices.reserve_max_minutes, 5.0);
         assert_eq!(slices.reserve_slice_prefix, "t_res");
+    }
+
+    #[test]
+    fn builds_are_off_by_default_and_keep_the_report_start_values() {
+        let config = Config::defaults(16);
+        assert!(!config.builds.enabled());
+        assert_eq!(config.builds.slice, "builds.slice");
+        assert_eq!(config.builds.start_free_gb, 16.0);
+        assert_eq!(config.builds.refuse_free_gb, 8.0);
+        assert_eq!(config.builds.pressure_limit, 10.0);
+        assert_eq!(config.builds.wait_seconds, 120.0);
+        assert_eq!(config.builds.check_seconds, 5.0);
+        assert_eq!(config.agent_slices.builds_slice, None);
+    }
+
+    #[test]
+    fn builds_table_parses_and_joins_the_watched_slices() {
+        let text = "[builds]\nmemory_max_gb = 30\nmemory_high_gb = 24\nswap_max_gb = 2\nsignatures = [\"just build\"]\n";
+        let config = Config::from_toml(text, 16).unwrap();
+        assert!(config.builds.enabled());
+        assert_eq!(config.builds.memory_max_gb, Some(30.0));
+        assert_eq!(config.builds.memory_high_gb, Some(24.0));
+        assert_eq!(config.builds.swap_max_gb, Some(2.0));
+        assert_eq!(config.builds.signatures, ["just build"]);
+        assert_eq!(config.agent_slices.builds_slice.as_deref(), Some("builds.slice"));
+    }
+
+    #[test]
+    fn bad_builds_values_are_rejected() {
+        for bad in [
+            "[builds]\nmemory_max_gb = 0\n",
+            "[builds]\nmemory_max_gb = -1\n",
+            "[builds]\nmemory_max_gb = 10\nmemory_high_gb = 20\n",
+            "[builds]\nstart_free_gb = 4\nrefuse_free_gb = 8\n",
+            "[builds]\ncheck_seconds = 0\n",
+            "[builds]\nslice = \"a-b.slice\"\n",
+            "[builds]\nslice = \"builds\"\n",
+            "[builds]\nmemory_maximum = 3\n",
+        ] {
+            assert!(Config::from_toml(bad, 16).is_err(), "accepted {bad}");
+        }
     }
 
     #[test]

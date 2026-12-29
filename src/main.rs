@@ -70,6 +70,7 @@ enum Command {
     Install,
     InstallBackstop,
     Slices,
+    ScopeStarted,
 }
 
 fn parse(args: &[String]) -> Result<Command, String> {
@@ -94,6 +95,8 @@ fn parse(args: &[String]) -> Result<Command, String> {
         "install" => Ok(Command::Install),
         "install-backstop" => Ok(Command::InstallBackstop),
         "slices" => Ok(Command::Slices),
+        // Internal: started by the meter inside a build's scope.
+        "scope-started" => Ok(Command::ScopeStarted),
         other => Err(format!("unknown command '{other}'")),
     }
 }
@@ -162,6 +165,7 @@ fn main() -> ExitCode {
         Ok(Command::Reserve) => ExitCode::from(slices::reserve::command(&args[1..])),
         Ok(Command::Install) => ExitCode::from(install::command(&args[1..])),
         Ok(Command::Slices) => ExitCode::from(slices::command(&args[1..])),
+        Ok(Command::ScopeStarted) => ExitCode::from(slices::builds::scope_started(&args[1..])),
         Ok(Command::InstallBackstop) => match backstop::run(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {

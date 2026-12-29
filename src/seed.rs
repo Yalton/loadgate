@@ -29,6 +29,17 @@ struct RawRules {
     light: Vec<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct RawBuilds {
+    #[serde(default)]
+    build: Vec<String>,
+}
+
+/// The compiled-in build signatures (`build` in seeds.toml), normalised.
+pub fn build_signatures() -> Vec<String> {
+    normalise(toml::from_str::<RawBuilds>(SEEDS).unwrap_or_default().build)
+}
+
 /// Where a class came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
@@ -151,7 +162,7 @@ mod tests {
         Entry {
             root: Some("/repo".to_string()),
             signature: signature.to_string(),
-            runs: (0..count).map(|i| Run { t: i as f64, cpu: cores * wall, wall }).collect(),
+            runs: (0..count).map(|i| Run { t: i as f64, cpu: cores * wall, wall, memory: None }).collect(),
         }
     }
 
@@ -162,6 +173,15 @@ mod tests {
     #[test]
     fn seed_list_ships_the_four_obvious_signatures() {
         assert_eq!(Rules::seeds().seed_heavy, ["dotnet test", "cargo test", "godot --headless", "pytest -n"]);
+    }
+
+    #[test]
+    fn seed_list_ships_build_signatures_without_making_them_heavy() {
+        let builds = build_signatures();
+        for expected in ["cargo build", "dotnet build", "msbuild", "./gradlew", "make", "cmake"] {
+            assert!(builds.iter().any(|build| build == expected), "missing {expected}");
+        }
+        assert_eq!(Rules::seeds().classify("cargo build", None, &config()), None);
     }
 
     #[test]

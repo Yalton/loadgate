@@ -348,6 +348,46 @@ loadgate reserve: 2 cores held for the whole run (20s).
   The share stayed fixed for the whole run, so the measurement counts.
 ```
 
+### One memory limit for all builds
+
+Agent slices get no memory limit, since a limit there would also throttle or
+kill the agents' own servers. Builds get one instead. With a `[builds]` table
+in the configuration, every build the meter starts runs in one slice
+(`builds.slice` by default) that has a memory limit for all builds together:
+
+```toml
+offload_command = "vapula run --"   # named when a build is refused
+
+[builds]
+memory_max_gb  = 30    # hard limit for all builds together
+memory_high_gb = 24    # the kernel slows builds from here
+swap_max_gb    = 2
+```
+
+A build is a command with a signature such as `cargo build`, `cargo test`,
+`dotnet build`, `msbuild`, `./gradlew`, `make` or `cmake` (the `build` list
+in `src/seeds.toml`, plus `builds.signatures`). It runs in its own scope
+inside the slice, so build servers it starts stay there after it ends. This
+covers every harness: Claude Code through `loadgate shell`, and Codex,
+OpenCode, Gemini CLI and Antigravity through `loadgate metered`. Their
+record-only hooks already rewrite commands into that form.
+
+Before a build starts, loadgate checks free memory. It starts at once with
+16 GB available and calm memory pressure. Otherwise it says it is waiting
+and checks again every 5 seconds for up to 2 minutes. If less than 8 GB is
+still free after that, it refuses with exit code 75:
+
+```
+loadgate: build not started: memory is low (5.2 GB free, memory pressure 30.0%; a build needs at least 8 GB) after waiting 120 s. Wait and try again, or run it on the compute pool: vapula run -- cargo build
+```
+
+`LOADGATE=local cargo build` skips the check, but not the slice. Every run
+also records its peak memory. `loadgate ledger` shows it as `PEAK MEM`. On
+systems other than Linux, builds run as before. `loadgate slices status`
+lists the builds slice with the agent slices: the watcher keeps it inside
+the shared core limit and puts its memory limits back if they change. See
+docs/design.md, "Builds slice".
+
 ## The capped runner
 
 ```bash

@@ -166,6 +166,7 @@ pub fn summarize(text: &str, since: f64, until: f64, by: By) -> Report {
             t: record.t,
             cpu: record.user + record.sys,
             wall: record.wall,
+            memory: record.memory(),
         };
         grouped.entry(by.key(&record)).or_default().push(run);
     }
@@ -400,6 +401,8 @@ mod tests {
             user: cpu,
             sys: 0.0,
             status: 0,
+            max_rss: None,
+            memory_peak: None,
         })
         .unwrap()
     }
