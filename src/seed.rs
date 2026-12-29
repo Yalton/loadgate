@@ -27,9 +27,37 @@ struct RawRules {
     heavy: Vec<String>,
     #[serde(default)]
     light: Vec<String>,
-    /// Goes in front of every command sent to another host.
     #[serde(default)]
-    offload_prefix: String,
+    offload: RawTravel,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawTravel {
+    prefix: String,
+    commands: Vec<String>,
+    never_words: Vec<String>,
+    variables: Vec<String>,
+    program_directories: Vec<String>,
+}
+
+/// The `[offload]` table of a repository's file: what its check commands
+/// need on another host, besides the user's own settings.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Travel {
+    /// Words in front of every command sent, for example a script that
+    /// prepares the host.
+    pub prefix: Vec<String>,
+    /// More check commands, as signatures.
+    pub commands: Vec<String>,
+    /// More words that keep a command here.
+    pub never_words: Vec<String>,
+    /// Variables that go along although they are `local_variables` for the
+    /// other repositories; `*` matches any run of characters.
+    pub variables: Vec<String>,
+    /// Directories, from the top of the tree, whose programs the other host
+    /// has under the same name.
+    pub program_directories: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -66,9 +94,7 @@ pub struct Rules {
     pub seed_heavy: Vec<String>,
     pub repository_heavy: Vec<String>,
     pub repository_light: Vec<String>,
-    /// Words in front of every command sent to another host, for example a
-    /// script that prepares it.
-    pub offload_prefix: Vec<String>,
+    pub travel: Travel,
 }
 
 /// Signatures are compared with single spaces between words.
@@ -99,7 +125,13 @@ impl Rules {
         Ok(Rules {
             repository_heavy: normalise(raw.heavy),
             repository_light: normalise(raw.light),
-            offload_prefix: raw.offload_prefix.split_whitespace().map(str::to_string).collect(),
+            travel: Travel {
+                prefix: raw.offload.prefix.split_whitespace().map(str::to_string).collect(),
+                commands: normalise(raw.offload.commands),
+                never_words: raw.offload.never_words,
+                variables: raw.offload.variables,
+                program_directories: raw.offload.program_directories,
+            },
             ..Rules::seeds()
         })
     }

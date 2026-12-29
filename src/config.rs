@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 mod offload_table;
 
-pub use offload_table::Offload;
+pub use offload_table::{Busy, Offload, STAY_VARIABLE};
 use offload_table::RawOffload;
 
 #[derive(Debug, Clone, PartialEq)]

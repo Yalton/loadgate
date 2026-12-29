@@ -328,8 +328,10 @@ Steam. See `docs/design.md`, "Away from the desktop".
 ### Checks a free host could run
 
 `[offload]` (off by default) finds the heavy test, lint and format-check
-commands that another machine could run from a copy of the working tree. It
-can only record them (`mode = "record"`): every command still runs here, and
+commands that another machine could run from a copy of the working tree, and
+only while this one is busy with agent work. With `stand_ins` it also sees
+the checks that scripts start: links named `cargo`, `pytest` and so on, first
+in the PATH of agent commands only. It can only record them (`mode = "record"`): every command still runs here, and
 `loadgate offload` lists what would have been sent, to which host, and which
 picks were wrong. With `mode = "send"` it runs them there for the
 repositories you list, says so in one line, and falls back to this machine

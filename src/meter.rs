@@ -89,7 +89,7 @@ fn unquote(word: &str) -> Option<String> {
 
 /// CPU seconds (user, system) of waited-for children, and the largest
 /// resident memory of any one of them in bytes.
-fn children_usage() -> (f64, f64, u64) {
+pub fn children_usage() -> (f64, f64, u64) {
     // SAFETY: getrusage fills the zeroed struct it is given.
     let usage = unsafe {
         let mut usage: libc::rusage = std::mem::zeroed();
@@ -185,6 +185,20 @@ pub struct Observation {
     /// Called when the command has ended. False: the cost is not what the
     /// command takes on this machine, so the ledger must not learn it.
     pub ended: Box<dyn FnOnce(Cost) -> bool>,
+}
+
+impl Observation {
+    /// The command runs as it is.
+    fn none() -> Observation {
+        Observation { instead: None, ended: Box::new(|_| true) }
+    }
+}
+
+/// Whether the shell understands `export NAME=VALUE; `, which an observer
+/// may put in front of the command.
+fn is_posix(shell: &std::ffi::OsStr) -> bool {
+    let name = std::path::Path::new(shell).file_name().unwrap_or_default();
+    ["sh", "bash", "zsh", "dash", "ksh"].iter().any(|known| name == *known)
 }
 
 struct Measured<'a> {
@@ -327,14 +341,13 @@ fn measure(
 ) -> u8 {
     let cwd = std::env::current_dir().ok();
     // Nothing in here may lose the command, not even a panic.
-    let observation = std::panic::catch_unwind(|| observer(command, cwd.clone()))
-        .unwrap_or_else(|_| Observation { instead: None, ended: Box::new(|_| true) });
+    let observation = std::panic::catch_unwind(|| if is_posix(shell) { observer(command, cwd.clone()) } else { Observation::none() })
+        .unwrap_or_else(|_| Observation::none());
     let instead = observation.instead.as_deref().and_then(|text| {
-        let script = if script == command { Some(text.to_string()) } else { with_command(script, text) };
-        script.map(|script| (text, script))
+        if script == command { Some(text.to_string()) } else { with_command(script, text) }
     });
-    let (running, script) = instead.as_ref().map_or((command, script), |(text, script)| (*text, script.as_str()));
-    let build = build_plan(running);
+    let script = instead.as_deref().unwrap_or(script);
+    let build = build_plan(command);
     if let Some(build) = &build {
         if let Err(code) = build.wait_for_memory(command) {
             return code;

@@ -800,23 +800,61 @@ It is off by default. `mode = "record"` writes down what would have been
 sent and runs every command here as before. `mode = "send"` also sends, but
 only from the repositories in `projects`; the others are still recorded.
 
-A command is looked at when one of its parts is on the `commands` list and
-the working tree holds the `marker` file, which means the repository is set
-up for offloading. Each such part would be sent only when all of this holds:
+### Where a check is seen
 
-- It can be started from its words alone: no variables, globs, piped or
-  redirected input, and no shell environment changed before it. A leading
-  `cd`, `timeout`, `nice`, `flock` and the like stay here, around it.
-- None of its words is on the `never_words` list: options that write files
-  wanted here or change sources, tests that need this machine's hardware.
-- It uses no absolute path, no path out of the working tree, and no file
-  that git ignores. Variables named in `local_variables` (a target
-  directory, a job count) are left out rather than holding it here, and a
-  program from `program_directories` counts by its name.
-- It is expected to take `min_cpu_seconds`: the median of its kept runs, or
-  the repository's `heavy` list while there are fewer than three. The
-  compiled-in list does not count: a small filtered test would be sent on
-  its word.
+An agent starts most checks from scripts, loops and variables, so the text
+of its command does not say what will run. loadgate looks at a program when
+it starts, with its final words:
+
+- **Stand-ins.** For each name in `stand_ins` (default none) the state
+  directory holds a link, `stand-ins/cargo` for example, that leads to
+  loadgate. The meter puts that directory first in the PATH of the agent's
+  command, so the links are found by its scripts too, and by nobody else: the
+  user's terminals, services and CI do not have that PATH. A stand-in started
+  outside a running agent command (a build tool kept its path) is the real
+  program at once.
+- **In front.** A listed program that the command text calls by its path
+  (`.venv/bin/pytest`) gets `loadgate offload run -- ` in front of it. One
+  called by path inside a script is not seen.
+
+A program that is not a listed check, or not in a repository with the
+`marker` file, is replaced by the real program at once: the next one of that
+name in PATH. The same happens after any error on the way. When loadgate is
+gone, the links lead nowhere and the shell's search passes them over. Taking
+the names out of `stand_ins` turns all of it off, for running commands too.
+The cost is about 3 ms per start of such a program and under 1 ms per command.
+
+`flock [OPTIONS] LOCK COMMAND` is looked at as a whole when COMMAND is a
+listed check. When that is sent, a lock in `skip_locks` is not taken: it only
+keeps work on this machine apart. For any other lock the check stays, and so
+does a check that runs while a lock is already held. When the pool fails, the
+lock is taken first and only then the command runs here.
+
+### What is sent
+
+A check is sent only when all of this holds:
+
+- This machine is busy (below), unless `only_when_busy = false`.
+- None of its words is on a `never_words` list: options that write files
+  wanted here or change sources, tests that need this machine's hardware,
+  benchmarks.
+- It is not timed: no word of `timing_words` in the agent's command and none
+  as the parent program. The `time` keyword inside a script is not seen. Not
+  inside `loadgate reserve` or `loadgate capped` either.
+- It uses no path out of the working tree and no file that git ignores.
+  Absolute paths into the tree are made relative, and a program from
+  `program_directories` counts by its name.
+- The variables that the agent's command set can go along: those that differ
+  from the environment the agent's shell was started with. The ones in
+  `local_variables` (a target directory, a job count) are left out. One with
+  a path outside the tree, or with a name that looks like a secret, keeps the
+  check here.
+- Its input is a terminal or `/dev/null`, and both outputs go to the same
+  place, since a pool returns one stream.
+- It is expected to take `min_cpu_seconds`: the median of earlier runs with
+  the same words, else of its kept runs of that signature, or the repository's
+  `heavy` list while there are fewer than three. The compiled-in list does not
+  count: a small filtered test would be sent on its word.
 - No untracked file, other than ignored ones, has a name that looks like a
   secret (`secret_files`): a copy of the tree would take it along.
 - `extra_command` exits 0. Its answer is used again for
@@ -824,35 +862,54 @@ up for offloading. Each such part would be sent only when all of this holds:
 - `free_command` exits 0 and prints the host as its last word.
 
 `LOADGATE=local` always keeps a command here. In record mode the look
-happens beside the running command and never delays it. Decisions go to `offload.log` in the
-state directory with what the command really cost.
+happens beside the running command and never delays it. Decisions go to
+`offload.log` in the state directory with what the command really cost and how
+busy the machine was.
 
-To send a part, the meter puts `loadgate offload send -- ` in front of just
-that part of the command text, so pipes, redirections and the parts around
-it stay here. The sender asks for a free host at that moment, never waits
-for one, and runs the offload `command` with the part's words after it:
+### Busy
+
+Every round the slice watcher writes `load.json` to the state directory:
+cores used, threads held back, free memory. Threads held back is the time
+that runnable threads waited because a slice had used up its quota
+(`throttled_usec` in cpu.stat), per second: what an agent feels as a slow
+build. Reserved runs do not count, since their quota is their purpose. The
+machine is busy once the average over `average_seconds` reaches
+`busy_threads`, or while less than `busy_free_gb` of memory is free. It stops
+being busy when the average has been under `calm_threads` for `calm_seconds`,
+so it does not flip with every command. Without a watcher it is never busy.
+
+### Sending
+
+The sender asks for a free host at that moment, never waits for one, and
+runs the offload `command` with the check's words after it:
 
 - One line on standard error says which host runs it and how to force a
-  local run. Output is passed on as it comes. Whether standard error stays
-  apart depends on the offload command; assume it is mixed into standard
-  output.
+  local run. Output is passed on as it comes, mixed into one stream.
 - The exit status is the command's own. When it is one of `failure_codes`
   and a line of error output starts with `failure_prefix`, the pool failed:
-  the sender says so and runs the part here from the start, as a build in
-  the builds slice when it is one.
+  the sender says so and runs the check here from the start.
 - Signals are passed on, and the offload command gets a TERM when the sender
   dies in any other way (on Linux), so a time limit of the agent's tool does
   not leave a run behind.
-- `offload_prefix` in the repository's `.loadgate.toml` goes in front of the
-  words, for a script that prepares the other host; a path in it is taken
-  from the top of the tree.
 - A command with a part that ran elsewhere teaches the ledger nothing.
+
+A repository says what its checks need in an `[offload]` table of its
+`.loadgate.toml`:
+
+```toml
+[offload]
+prefix = "tools/on-the-pool"            # in front of the words; a path counts from the top of the tree
+commands = ["tools/check-format"]       # more check commands, as signatures
+never_words = ["--nocapture"]           # more words that keep a check here
+variables = ["RUST_TEST_THREADS"]       # go along although they are local_variables
+program_directories = [".venv/bin"]     # programs the other host has by name, after the prefix
+```
 
 `loadgate offload [report]` lists what would have been sent, marks the picks
 that turned out to be light, and counts why the others stayed. `loadgate
-offload replay` makes the same decisions again from `runs.log` with today's
-settings and the ledger as it was at each moment, without asking for hosts;
-use it to see what a changed setting would do.
+offload replay` decides again for the commands in `runs.log`, from their text
+and today's settings, as if the machine had been busy and a host free; use it
+to see what a changed setting would do. It does not see into scripts.
 
 ## Configuration
 
@@ -914,6 +971,15 @@ failure_codes  = [69, 70, 75]    # with a line starting with failure_prefix: the
 extra_cache_seconds = 10
 command_seconds = 10             # longest either command may take
 min_cpu_seconds = 120
+stand_ins      = []              # program names to watch in scripts too: ["cargo", "flock", "pytest"]
+skip_locks     = []              # lock files a sent command need not take; * matches any characters
+timing_words   = ["time", "hyperfine", "perf", "..."]
+only_when_busy = true
+busy_threads   = 2.0             # threads held back by the shared limit, on average
+calm_threads   = 1.0             # no longer busy after calm_seconds under this
+calm_seconds   = 60
+average_seconds = 15
+busy_free_gb   = 16              # busy as well with less free memory
 commands       = ["cargo test", "cargo fmt --check", "pytest", "..."]     # these lists: defaults in config.rs
 never_words    = ["--fix", "--ignored", "gpu", "..."]
 secret_files   = [".env", "*.pem", "*secret*", "..."]

@@ -1,8 +1,8 @@
 //! Where one segment of a command could be handed to another program, and
 //! when it cannot.
 
-use super::tokens::Word;
-use super::{drop_wrapper, is_assignment, KEYWORD_PREFIXES};
+use super::tokens::{tokenize, Token, Word};
+use super::{analyze_segment, drop_wrapper, is_assignment, program_name, Options, SegmentResult, KEYWORD_PREFIXES};
 
 /// One segment that is a plain program call: every word is known without a
 /// shell, so the same words can be run somewhere else, and a prefix put at
@@ -95,6 +95,51 @@ pub fn place(command: &str, all_words: &[&Word], surroundings: &Surroundings) ->
     })
 }
 
+/// The program one segment of a command starts, whatever its other words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Call {
+    pub signature: String,
+    /// Index of the program word's first character, in characters.
+    pub at: usize,
+    pub program: String,
+    /// A `flock` in front of it holds a lock while it runs.
+    pub locked: bool,
+}
+
+/// Wrappers that start the word after them, so that word can be another
+/// program that starts the first one.
+const STARTERS: &[&str] = &["nice", "timeout", "taskset", "stdbuf", "flock", "env", "nohup", "setsid", "command", "exec", "time"];
+
+/// Every program call in `command`; none when it cannot be parsed with
+/// confidence.
+pub fn calls(command: &str, options: &Options) -> Vec<Call> {
+    let mut calls = Vec::new();
+    for segment in tokenize(command).unwrap_or_default().split(|token| *token == Token::Separator) {
+        let words: Vec<&Word> =
+            segment.iter().filter_map(|token| if let Token::Word(word) = token { Some(word) } else { None }).collect();
+        let signature = match analyze_segment(&words, options) {
+            SegmentResult::Trivial => continue,
+            SegmentResult::Unsure => return Vec::new(),
+            SegmentResult::Segment(segment) => segment.signature,
+        };
+        let (mut rest, mut locked) = (&words[..], false);
+        while let Some(first) = rest.first() {
+            let name = program_name(&first.text);
+            if is_assignment(first) || (first.plain && KEYWORD_PREFIXES.contains(&name)) {
+                rest = &rest[1..];
+            } else if STARTERS.contains(&name) && drop_wrapper(&mut rest) {
+                locked |= name == "flock";
+            } else {
+                break;
+            }
+        }
+        if let Some(first) = rest.first().filter(|first| !first.text.starts_with('-')) {
+            calls.push(Call { signature, at: first.start, program: first.text.clone(), locked });
+        }
+    }
+    calls
+}
+
 /// The word with a leading, unquoted `~/` replaced as the shell does.
 fn expand_home(word: &Word) -> String {
     match (word.text.strip_prefix("~/"), std::env::var("HOME")) {
@@ -115,7 +160,27 @@ fn piped_into(command: &str, start: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{analyze, Options};
+    use super::super::{analyze, calls, Options};
+
+    #[test]
+    fn signature_calls_name_the_program_word_and_its_place() {
+        let found = |command: &str| -> Vec<(String, String, bool)> {
+            let text: Vec<char> = command.chars().collect();
+            let word = |at: usize| text[at..].iter().take_while(|c| **c != ' ').collect::<String>();
+            calls(command, &Options::default()).iter().map(|call| (call.signature.clone(), word(call.at), call.locked)).collect()
+        };
+        let one = |signature: &str, word: &str, locked: bool| vec![(signature.to_string(), word.to_string(), locked)];
+        assert_eq!(found("cd é && A=1 .venv/bin/pytest $X | tail"), one("pytest", ".venv/bin/pytest", false));
+        assert_eq!(found("env A=1 timeout 60 .venv/bin/python -m pytest -q"), one("pytest", ".venv/bin/python", false));
+        assert_eq!(found("flock -w 5 /tmp/l ~/.cargo/bin/cargo test"), one("cargo test", "~/.cargo/bin/cargo", true));
+        assert_eq!(found("\"$HOME/.cargo/bin/cargo\" test"), one("cargo test", "\"$HOME/.cargo/bin/cargo\"", false));
+        for none in ["[ -x .venv/bin/pytest ]", "for x in .venv/bin/pytest; do echo; done", "cat <<E\n.venv/bin/pytest\nE\n",
+            "case x in .venv/bin/pytest) ;; esac", "x=$(.venv/bin/pytest)", "echo '.venv/bin/pytest'"] {
+            assert_eq!(found(none), [], "{none}");
+        }
+        // A list in parentheses starts nothing.
+        assert!(found("a=(.venv/bin/pytest -q); echo").iter().all(|(_, word, _)| !word.contains("pytest")));
+    }
 
     #[test]
     fn signature_place_is_where_a_prefix_hands_over_just_this_segment() {

@@ -12,7 +12,7 @@ mod place;
 mod tokens;
 
 use place::{place, Surroundings};
-pub use place::Place;
+pub use place::{calls, Place};
 use tokens::{tokenize, Token, Word};
 
 /// Why a segment is never denied.
