@@ -865,10 +865,11 @@ A check is sent only when all of this holds:
   check here.
 - Its input is a terminal or `/dev/null`, and both outputs go to the same
   place, since a pool returns one stream.
-- It is expected to take `min_cpu_seconds`: the median of earlier runs with
-  the same words, else of its kept runs of that signature, or the repository's
-  `heavy` list while there are fewer than three. The compiled-in list does not
-  count: a small filtered test would be sent on its word.
+- It is expected to take `min_cpu_seconds`: the median of the last five runs
+  with the same words in this repository. Runs of the same kind do not count,
+  since `cargo test` is a single test as well as a whole suite. Words that
+  never ran here stay, unless the repository's `heavy` list names their kind;
+  the compiled-in list does not count.
 - No untracked file, other than ignored ones, has a name that looks like a
   secret (`secret_files`): a copy of the tree would take it along.
 - `extra_command` exits 0. Its answer is used again for

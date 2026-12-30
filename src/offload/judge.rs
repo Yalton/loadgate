@@ -1,11 +1,11 @@
 //! Whether one check command could run on another host: its words, what it
 //! costs, the files it needs, and whether a host is free.
 
-use super::costs::{self, Costs};
+use super::costs::Costs;
 use crate::config::{Config, Offload};
-use crate::ledger::{self, Ledger};
+use crate::ledger;
 use crate::probe;
-use crate::seed::{Rules, Source, MEASURED_RUNS};
+use crate::seed::{Rules, Source};
 use crate::signature::{self, Exempt, Segment};
 use crate::slices::{builds::listed_as, matches, reserve::quote};
 use std::path::{Component, Path, PathBuf};
@@ -26,7 +26,6 @@ pub struct Work<'a> {
 /// What a decision is made from, besides the command.
 pub struct Context<'a> {
     pub config: &'a Config,
-    pub ledger: &'a Ledger,
     pub costs: &'a Costs,
 }
 
@@ -140,28 +139,23 @@ impl Work<'_> {
     }
 
     /// Why the command is expected to cost at least `min_cpu_seconds`, or
-    /// why not. The repository's own lists come first, then the runs of the
-    /// very same words, then those of its signature once there are enough. The
-    /// compiled-in list is not enough: a small filtered test would be sent on
-    /// its word.
+    /// why not. Only runs of the very same words tell: a kind such as `cargo
+    /// test` holds single tests and whole suites. Words never run before are
+    /// taken for heavy on the repository's own list only; the compiled-in one
+    /// would send small filtered tests.
     fn expected_heavy(&self, argv: &[String], context: &Context) -> Result<String, String> {
-        let root = self.root();
-        let entry = context.ledger.find(Some(root.as_str()).filter(|root| !root.is_empty()), self.signature);
-        let class = self.rules.classify(self.signature, entry, context.config);
-        let (median, runs, of) = match (class, context.costs.median(&root, &quote(argv))) {
-            (Some((ledger::Class::Light, Source::Repository)), _) => return Err("listed as light".to_string()),
-            (Some((_, Source::Repository)), known) if known.is_none_or(|(_, runs)| runs < MEASURED_RUNS) => return Ok("listed as heavy".to_string()),
-            (_, Some((median, runs))) => (median, runs, "of these words"),
-            (Some((_, Source::Measured)), None) => {
-                let cpu: Vec<f64> = entry.iter().flat_map(|entry| &entry.runs).map(|run| run.cpu).collect();
-                let runs = cpu.len();
-                (costs::median(cpu).unwrap_or(0.0), runs, "of its kind")
+        let listed = self.rules.classify(self.signature, None, context.config);
+        if listed == Some((ledger::Class::Light, Source::Repository)) {
+            return Err("listed as light".to_string());
+        }
+        match context.costs.median(&self.root(), &quote(argv)) {
+            Some((median, runs)) => {
+                let text = format!("median of {runs} runs of these words is {median:.0} CPU s");
+                if median >= context.config.offload.min_cpu_seconds { Ok(text) } else { Err(format!("light: {text}")) }
             }
-            (Some((_, Source::Seed)), None) => return Err("not measured often enough yet".to_string()),
-            (Some((_, Source::Repository)) | None, None) => return Err("never measured and on no list".to_string()),
-        };
-        let text = format!("median of {runs} runs {of} is {median:.0} CPU s");
-        if median >= context.config.offload.min_cpu_seconds { Ok(text) } else { Err(format!("light: {text}")) }
+            None if matches!(listed, Some((_, Source::Repository))) => Ok("listed as heavy".to_string()),
+            None => Err("these words were never measured".to_string()),
+        }
     }
 }
 
@@ -338,7 +332,6 @@ fn text_verdict(segment: &Segment, work: &Work, context: &Context) -> Result<Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ledger::{Entry, Run};
 
     /// A git repository with the marker file, removed when dropped.
     struct Repository(PathBuf);
@@ -355,17 +348,16 @@ mod tests {
             Repository(dir)
         }
 
+        /// Judged after runs of the very same words that took `cpu` seconds.
         fn judge(&self, command: &str, cpu: &[f64]) -> Vec<Judged> {
             let mut config = Config::defaults(16);
             config.offload.marker = "pool.toml".to_string();
-            let entry = |signature: &str| Entry {
-                root: Some(self.0.to_string_lossy().into_owned()),
-                signature: signature.to_string(),
-                runs: cpu.iter().map(|&cpu| Run { t: 0.0, cpu, wall: cpu, memory: None }).collect(),
-            };
-            let entries = ["cargo test", "cargo fmt", "pytest"].map(entry).to_vec();
-            let ledger = Ledger { entries, ..Ledger::default() };
-            from_text(command, &self.0, &Context { config: &config, ledger: &ledger, costs: &Costs::default() })
+            let judge = |costs: &Costs| from_text(command, &self.0, &Context { config: &config, costs });
+            let mut costs = Costs::default();
+            for words in judge(&costs).iter().filter_map(|judged| judged.words.as_ref()) {
+                cpu.iter().for_each(|&cpu| costs.add(&self.0.to_string_lossy(), words, 0.0, cpu));
+            }
+            judge(&costs)
         }
 
         fn sent(&self, command: &str) -> bool {
@@ -478,19 +470,22 @@ mod tests {
     }
 
     #[test]
-    fn runs_of_the_same_words_say_more_than_runs_of_the_same_kind() {
+    fn single_tests_and_whole_suites_are_told_apart() {
         let repository = Repository::new("words");
         let rules = Rules::default();
         let config = Config::defaults(16);
         let mut costs = Costs::default();
-        costs.add(&repository.0.to_string_lossy(), "cargo test -p big", 1.0, 700.0);
-        let ledger = Ledger::default();
-        let picked = |words: &str| {
+        for _ in 0..8 {
+            costs.add(&repository.0.to_string_lossy(), "cargo test one_name", 1.0, 3.0);
+        }
+        costs.add(&repository.0.to_string_lossy(), "cargo test", 2.0, 290.0);
+        let judged = |words: &str| {
             let argv: Vec<String> = words.split(' ').map(str::to_string).collect();
             let work = Work { signature: "cargo test", argv: &argv, dir: &repository.0, top: &repository.0, rules: &rules };
-            work.fit(&Context { config: &config, ledger: &ledger, costs: &costs }).is_ok()
+            work.fit(&Context { config: &config, costs: &costs })
         };
-        assert!(picked("cargo test -p big"));
-        assert!(!picked("cargo test -p small"));
+        assert!(judged("cargo test").is_ok());
+        assert!(judged("cargo test one_name").unwrap_err().starts_with("light"));
+        assert!(judged("cargo test other_name").unwrap_err().contains("never measured"));
     }
 }

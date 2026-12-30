@@ -257,8 +257,7 @@ impl Check {
         if std::env::var("LOADGATE").is_ok_and(|value| value == "local") {
             return Err("LOADGATE=local".to_string());
         }
-        let ledger = ledger::state_dir().and_then(|dir| ledger::load(&dir)).unwrap_or_default();
-        let why = self.work().fit(&Context { config: &self.config, ledger: &ledger, costs: &Costs::load() })?;
+        let why = self.work().fit(&Context { config: &self.config, costs: &Costs::load() })?;
         if let Some(reason) = &self.stay {
             return Err(reason.clone());
         }

@@ -5,7 +5,7 @@
 use super::costs::Costs;
 use super::judge::{self, Context};
 use crate::config::Config;
-use crate::ledger::{self, Ledger, Record};
+use crate::ledger::{self, Record};
 use crate::meter::Cost;
 use crate::slices::load::Load;
 use serde::{Deserialize, Serialize};
@@ -101,12 +101,11 @@ fn logged(state: &Path) -> Vec<Line> {
         .collect()
 }
 
-/// Decide again for every run in `text` (runs.log), each with the ledger as
-/// it was when the run started. Files are looked at as they are now.
+/// Decide again for every run in `text` (runs.log), each from the runs before
+/// it. Files are looked at as they are now.
 pub fn replay(text: &str, since: f64, config: &Config) -> Vec<Line> {
     let mut records: Vec<Record> = text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
     records.sort_by(|a, b| a.t.total_cmp(&b.t));
-    let mut ledger = Ledger::default();
     let mut costs = Costs::default();
     let mut lines = Vec::new();
     for record in &records {
@@ -114,7 +113,7 @@ pub fn replay(text: &str, since: f64, config: &Config) -> Vec<Line> {
         let place = [&record.cwd, &record.root].into_iter().flatten().map(Path::new).find(|path| path.is_dir());
         let cpu = record.user + record.sys;
         let cost = Cost { t: record.t, wall: record.wall, cpu, status: record.status };
-        let context = Context { config, ledger: &ledger, costs: &costs };
+        let context = Context { config, costs: &costs };
         let judged = place.map(|cwd| judge::from_text(&record.cmd, cwd, &context)).unwrap_or_default();
         for judged in judged {
             let root = crate::signature::repository_root(&judged.dir).map(|root| root.to_string_lossy().into_owned());
@@ -130,7 +129,6 @@ pub fn replay(text: &str, since: f64, config: &Config) -> Vec<Line> {
                 lines.push(Line { root, alone: judged.alone, ..line });
             }
         }
-        ledger.add(record);
     }
     lines
 }
