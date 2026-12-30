@@ -23,4 +23,12 @@ the section.
 | cli (CLI and install) | `src/main.rs`, `src/install.rs` |  |  | Command-line entry point and the install command that prints or applies harness settings. *Why:* Wiring and user-facing setup that depends on the other concepts but owns no decision logic. |
 | adapters (Harness adapters) | `adapters/**` |  |  | Plugin code for harnesses without a native hook; the OpenCode plugin asks loadgate hook pre before each shell command. *Why:* Written in TypeScript and installed into the harness, so it ships separately from the Rust binary. |
 | tests (Integration tests) | `tests/**` |  |  | Integration tests that run the built binary. *Why:* Kept separate from source so placement checks do not apply to test code. |
+
+### Flags
+
+| Flag | Concept | Purpose | Expires | Bead |
+|---|---|---|---|---|
+| `offload` | gate | Trial: record which heavy checks a free host could run (offload.mode = record), and send them there (mode = send, not switched on). Off by default. | 2027-01-12 | lg-4uj |
+| `deny-heavy-commands` | gate | Refuse heavy commands while the machine is loaded (loadgate hook pre without --record-only). Installed record-only. | 2027-01-12 | lg-h8l |
+| `gemini-cli-hook` | gate | The before-command hook for Gemini CLI (--harness gemini), built from the documented format and never run live. | 2027-01-12 | lg-avv |
 <!-- arc:end -->
