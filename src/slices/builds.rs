@@ -19,7 +19,7 @@
 use crate::config::{Builds, Config};
 use crate::signature::{self, Analysis, Exempt};
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::time::{Duration, Instant};
 
@@ -69,10 +69,10 @@ pub trait Host {
     /// Make sure the slice carries the configured limits before a build
     /// starts in it.
     fn prepare_slice(&self, builds: &Builds) -> Result<(), String>;
-    /// Start `program` (with its arguments) in a new scope inside the
-    /// slice, with the extra systemd `properties` on the scope. Err: the
+    /// Start `program` (with its arguments) in a new scope in `slice`, the
+    /// builds slice or one inside it, with the extra systemd `properties` on the scope. Err: the
     /// scope could not be made and nothing was run.
-    fn spawn(&self, builds: &Builds, program: &[OsString], properties: &[String]) -> Result<Scoped, String>;
+    fn spawn(&self, slice: &str, program: &[OsString], properties: &[String]) -> Result<Scoped, String>;
 }
 
 /// The host of this machine; None where builds are not limited.
@@ -85,6 +85,23 @@ pub fn host() -> Option<Box<dyn Host>> {
     {
         None
     }
+}
+
+/// The slice `name` inside the builds slice `parent`: systemd puts
+/// `builds-work.slice` under `builds.slice`.
+pub fn inside(parent: &str, name: &str) -> String {
+    format!("{}-{name}", parent.trim_end_matches(".slice"))
+}
+
+/// The slice inside the builds slice `parent` where builds run.
+pub fn work_slice(parent: &str) -> String {
+    inside(parent, "work.slice")
+}
+
+/// The cgroup directory of slice `name`: `a-b.slice` lies in `a.slice`.
+pub fn slice_path(manager: &Path, name: &str) -> PathBuf {
+    let dashes = name.match_indices('-').map(|(at, _)| format!("{}.slice", &name[..at]));
+    dashes.chain([name.to_string()]).fold(manager.to_path_buf(), |path, part| path.join(part))
 }
 
 /// Keep the configured limits on the builds slice while it exists. Called
@@ -396,7 +413,7 @@ impl Build {
         }
     }
 
-    /// The slice the build runs in.
+    /// The slice around all builds, which has their memory limit.
     pub fn slice(&self) -> &str {
         &self.builds.slice
     }
@@ -406,12 +423,14 @@ impl Build {
         self.host.prepare_slice(&self.builds)
     }
 
-    /// Start `program` in the slice, with extra systemd `properties` on its
+    /// Start `program` among the builds, or in `own`, a slice of its own
+    /// inside the builds slice, with extra systemd `properties` on its
     /// scope. Err: it could not be put there; the caller then runs it as
     /// before, so a broken slice never stops a build.
-    pub fn spawn(&self, program: &[OsString], properties: &[String]) -> Result<Scoped, String> {
+    pub fn spawn(&self, own: Option<&str>, program: &[OsString], properties: &[String]) -> Result<Scoped, String> {
         self.host.prepare_slice(&self.builds)?;
-        self.host.spawn(&self.builds, program, properties)
+        let slice = own.map_or_else(|| work_slice(&self.builds.slice), str::to_string);
+        self.host.spawn(&slice, program, properties)
     }
 
     /// Say why the build ended when the memory limit stopped it.

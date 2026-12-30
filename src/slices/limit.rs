@@ -3,6 +3,7 @@
 //! shares into as few quota changes as keep the limit. Pure functions; the
 //! caller reads the slices and applies the changes.
 
+use super::builds::work_slice;
 use super::{matches, Slice};
 use crate::config::AgentSlices;
 use std::collections::BTreeMap;
@@ -19,20 +20,28 @@ pub fn ceiling(settings: &AgentSlices, limit: f64, name: &str) -> f64 {
         .fold(limit, f64::min)
 }
 
+/// The share `name` always keeps: builds have a larger one, since a
+/// reservation must not stop them.
+fn floor(settings: &AgentSlices, name: &str) -> f64 {
+    let builds = settings.builds_slice.as_ref().is_some_and(|parent| work_slice(parent) == name);
+    if builds { settings.builds_min_cores } else { settings.min_cores }
+}
+
 /// Split `limit` cores across slices. `demands[i]` is what slice i asks for
 /// (None: unknown, as for a slice seen for the first time) and `ceilings[i]`
-/// its own cap. Every slice gets at least `min(min_cores, limit / n, its
-/// ceiling)`; the shares never add up to more than `limit`; cores nobody is
-/// asking for are spread over the slices that can still take them, so a busy
-/// slice is not held at its demand.
-pub fn allocate(limit: f64, min_cores: f64, demands: &[Option<f64>], ceilings: &[f64]) -> Vec<f64> {
+/// its own cap. Every slice gets at least its floor or its ceiling, whichever
+/// is lower (all floors shrink alike when they do not fit); the shares never
+/// add up to more than `limit`; cores nobody is asking for are spread over
+/// the slices that can still take them, so a busy slice is not held at its
+/// demand.
+pub fn allocate(limit: f64, floors: &[f64], demands: &[Option<f64>], ceilings: &[f64]) -> Vec<f64> {
     let count = demands.len();
     if count == 0 {
         return Vec::new();
     }
-    let floor = min_cores.min(limit / count as f64);
+    let fit = (limit / floors.iter().sum::<f64>()).min(1.0);
     let caps: Vec<f64> = ceilings.iter().map(|cap| cap.min(limit).max(0.0)).collect();
-    let mut shares: Vec<f64> = caps.iter().map(|cap| floor.min(*cap)).collect();
+    let mut shares: Vec<f64> = caps.iter().zip(floors).map(|(cap, floor)| (floor * fit).min(*cap)).collect();
     let wants: Vec<f64> = demands
         .iter()
         .zip(&caps)
@@ -136,7 +145,8 @@ pub fn plan_limit(
         .iter()
         .map(|slice| ceiling(settings, limit, &slice.name))
         .collect();
-    let targets: Vec<f64> = allocate(limit, settings.min_cores, &demands, &ceilings)
+    let floors: Vec<f64> = slices.iter().map(|slice| floor(settings, &slice.name)).collect();
+    let targets: Vec<f64> = allocate(limit, &floors, &demands, &ceilings)
         .into_iter()
         .map(rounded)
         .collect();
@@ -205,19 +215,24 @@ pub fn plan_limit(
         .collect()
 }
 
-/// Whether `cores` can be reserved out of `limit` while `others` other
-/// slices each keep `min_cores`. The error says how much could be.
-pub fn room_for(limit: f64, min_cores: f64, cores: f64, others: usize) -> Result<(), String> {
-    let needed = others as f64 * min_cores;
+/// Whether `cores` can be reserved out of `limit` while the slices `others`
+/// keep their floors, and builds theirs even before the first one starts.
+/// The error says how much could be.
+pub fn room_for(settings: &AgentSlices, limit: f64, cores: f64, others: &[Slice]) -> Result<(), String> {
+    let builds = settings.builds_slice.as_ref().map(|parent| work_slice(parent));
+    let agents = others.iter().filter(|slice| Some(&slice.name) != builds.as_ref()).count();
+    let for_builds = if builds.is_some() { settings.builds_min_cores } else { 0.0 };
+    let needed = agents as f64 * settings.min_cores + for_builds;
     if cores + needed <= limit + 1e-9 {
         return Ok(());
     }
     let most = ((limit - needed) * 100.0).floor().max(0.0) / 100.0;
+    let and_builds = if builds.is_some() { format!(" and builds {for_builds} (builds.min_cores)") } else { String::new() };
     Err(format!(
-        "{cores} cores cannot be reserved: the other {others} agent slice{} need {min_cores} core{} each \
-         (agent_slices.min_cores) out of {limit}, so at most {most} can be reserved now",
-        if others == 1 { "" } else { "s" },
-        if min_cores == 1.0 { "" } else { "s" },
+        "{cores} cores cannot be reserved: {agents} other agent slice{} need {} each (agent_slices.min_cores){and_builds} \
+         out of {limit}, so at most {most} can be reserved now",
+        if agents == 1 { "" } else { "s" },
+        settings.min_cores,
     ))
 }
 
@@ -241,7 +256,7 @@ pub fn plan_reserved(
         .filter(|(slice, _)| slice.name != reserved)
         .map(|(slice, rate)| (slice.clone(), *rate))
         .unzip();
-    room_for(limit, settings.min_cores, cores, others.len())?;
+    room_for(settings, limit, cores, &others)?;
     let mut plan = plan_limit(settings, limit - cores, &others, &other_rates);
     let current = slices
         .iter()
@@ -359,9 +374,30 @@ mod tests {
         let slices: Vec<Slice> = (0..4).map(|i| quota_slice(&format!("s{i}.slice"), Some(3.0))).collect();
         let error = plan_reserved(&settings, 12.0, "t_res_7.slice", 9.0, &slices, &[None; 4]).unwrap_err();
         assert!(error.contains("at most 8 can be reserved"), "{error}");
-        assert!(room_for(12.0, 1.0, 8.0, 4).is_ok());
-        assert!(room_for(12.0, 1.0, 8.5, 4).is_err());
-        assert!(room_for(3.0, 1.0, 2.0, 1).is_ok());
+        assert!(room_for(&settings, 12.0, 8.0, &slices).is_ok());
+        assert!(room_for(&settings, 12.0, 8.5, &slices).is_err());
+        assert!(room_for(&settings, 3.0, 2.0, &slices[..1]).is_ok());
+    }
+
+    #[test]
+    fn builds_keep_their_own_minimum_beside_a_reservation() {
+        let settings = AgentSlices { builds_slice: Some("builds.slice".into()), ..AgentSlices::default() };
+        let slices = [
+            quota_slice("a.slice", Some(5.0)),
+            quota_slice("b.slice", Some(4.0)),
+            quota_slice("builds-work.slice", Some(3.0)),
+        ];
+        // The agent slices ask for all they can get, the builds for nothing.
+        let rates = [Some(9.0), Some(9.0), Some(0.0)];
+        let run = "builds-t_res_7.slice";
+        let plan: BTreeMap<String, f64> = plan_reserved(&settings, 12.0, run, 8.0, &slices, &rates).unwrap().into_iter().collect();
+        assert_eq!(plan[run], 8.0);
+        assert!(plan["builds-work.slice"] >= 1.99, "{plan:?}");
+        assert!(plan.values().sum::<f64>() <= 12.0 + 1e-9, "{plan:?}");
+        // The builds' share is kept free before the first build has started.
+        let error = room_for(&settings, 12.0, 8.5, &slices[..2]).unwrap_err();
+        assert!(error.contains("builds 2 (builds.min_cores)") && error.contains("at most 8 can"), "{error}");
+        assert!(room_for(&settings, 12.0, 8.5, &slices).is_err());
     }
 
     #[test]
@@ -392,7 +428,7 @@ mod tests {
             (1.0, vec![None, Some(3.0), Some(0.0)], vec![1.0, 1.0, 1.0]),
         ];
         for (limit, demands, ceilings) in cases {
-            let shares = allocate(limit, 1.0, &demands, &ceilings);
+            let shares = allocate(limit, &vec![1.0; demands.len()], &demands, &ceilings);
             assert!(total(&shares) <= limit + 1e-9, "{shares:?} over {limit}");
             for (share, cap) in shares.iter().zip(&ceilings) {
                 assert!(*share <= cap + 1e-9, "{share} over its ceiling {cap}");
@@ -402,13 +438,13 @@ mod tests {
 
     #[test]
     fn every_slice_keeps_its_minimum() {
-        let shares = allocate(12.0, 1.0, &[Some(30.0), Some(0.0), Some(30.0)], &[12.0; 3]);
+        let shares = allocate(12.0, &[1.0; 3], &[Some(30.0), Some(0.0), Some(30.0)], &[12.0; 3]);
         assert!(
             shares.iter().all(|share| *share >= 1.0 - 1e-9),
             "{shares:?}"
         );
         // With more slices than the limit allows a whole core each, they split it.
-        let crowded = allocate(2.0, 1.0, &[Some(5.0); 4], &[2.0; 4]);
+        let crowded = allocate(2.0, &[1.0; 4], &[Some(5.0); 4], &[2.0; 4]);
         assert!(
             crowded.iter().all(|share| (*share - 0.5).abs() < 1e-9),
             "{crowded:?}"
@@ -420,20 +456,20 @@ mod tests {
         // A shared limit of 12 cores with one slice held to a ceiling of 8 inside it.
         let shares = allocate(
             12.0,
-            1.0,
+            &[1.0; 3],
             &[Some(20.0), Some(1.0), Some(1.0)],
             &[8.0, 12.0, 12.0],
         );
         assert!((shares[0] - 8.0).abs() < 1e-9, "{shares:?}");
         assert!((total(&shares) - 12.0).abs() < 1e-9, "{shares:?}");
-        let busy_one = allocate(12.0, 1.0, &[Some(1.0), Some(30.0)], &[12.0, 12.0]);
+        let busy_one = allocate(12.0, &[1.0; 2], &[Some(1.0), Some(30.0)], &[12.0, 12.0]);
         assert!(busy_one[1] >= 10.0 - 1e-9, "{busy_one:?}");
-        assert!(allocate(12.0, 1.0, &[], &[]).is_empty());
+        assert!(allocate(12.0, &[], &[], &[]).is_empty());
     }
 
     #[test]
     fn a_new_slice_gets_a_fair_share_at_once() {
-        let shares = allocate(12.0, 1.0, &[Some(30.0), None], &[12.0, 12.0]);
+        let shares = allocate(12.0, &[1.0; 2], &[Some(30.0), None], &[12.0, 12.0]);
         assert!(
             (shares[0] - 6.0).abs() < 1e-9 && (shares[1] - 6.0).abs() < 1e-9,
             "{shares:?}"

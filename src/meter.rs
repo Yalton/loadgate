@@ -322,7 +322,7 @@ fn start(
 ) -> std::io::Result<(std::process::Child, Option<Box<dyn builds::RunWatch>>)> {
     if let Some(build) = build {
         let program = [shell.to_os_string(), "-c".into(), script.into()];
-        match build.spawn(&program, &[]) {
+        match build.spawn(None, &program, &[]) {
             Ok(scoped) => return Ok((scoped.child, Some(scoped.watch))),
             Err(reason) => eprintln!("loadgate: running this build outside the builds slice: {reason}"),
         }

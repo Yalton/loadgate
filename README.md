@@ -360,7 +360,7 @@ exit status is its own. One reservation runs at a time, for at most
 normal share. The reservation also ends when the command ends or is
 killed, when the terminal closes, or when the watcher stops. It is refused,
 with exit status 75, when the other slices could not each keep
-`min_cores`.
+`min_cores`, and builds `builds.min_cores`.
 
 At the end it prints, on stderr, how much of the reserved time the run was
 throttled and whether the share stayed fixed:
@@ -394,7 +394,9 @@ covers every harness: Claude Code through `loadgate shell`, and Codex,
 OpenCode, Gemini CLI and Antigravity through `loadgate metered`. Their
 record-only hooks already rewrite commands into that form. Commands run
 through `loadgate capped` or `loadgate reserve` run in the builds slice too,
-whatever they are; a reservation then holds the builds slice at its cores.
+whatever they are. A reserved command has a slice of its own in there: it
+counts under the memory limit, and the builds beside it keep at least
+`builds.min_cores` (default 2) and take none of its cores.
 
 Before a build starts, loadgate checks free memory. It starts at once with
 16 GB available and calm memory pressure. Otherwise it says it is waiting

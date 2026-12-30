@@ -32,6 +32,7 @@ pub mod load;
 mod presence;
 pub mod reservation;
 pub mod reserve;
+use builds::{inside, work_slice};
 use limit::{plan_limit, plan_reserved, reservation_in_force, Meter};
 use reservation::{Ended, Heartbeat, Reservation};
 
@@ -191,23 +192,48 @@ fn reserve_pattern(settings: &AgentSlices) -> String {
     format!("{}_*.slice", settings.reserve_slice_prefix)
 }
 
-/// The slice a reserved run started by process `pid` gets.
-pub fn reserve_slice(settings: &AgentSlices, pid: u32) -> String {
-    format!("{}_{pid}.slice", settings.reserve_slice_prefix)
+/// The slice a reserved run started by process `pid` gets: inside the
+/// builds slice when `parent` names one, so its memory counts there.
+pub fn reserve_slice(settings: &AgentSlices, pid: u32, parent: Option<&str>) -> String {
+    let own = format!("{}_{pid}.slice", settings.reserve_slice_prefix);
+    parent.map_or(own.clone(), |parent| inside(parent, &own))
+}
+
+fn in_builds(settings: &AgentSlices, name: &str) -> bool {
+    settings.builds_slice.as_ref().is_some_and(|parent| name.starts_with(&inside(parent, "")))
 }
 
 pub fn is_reserve_slice(settings: &AgentSlices, name: &str) -> bool {
-    matches(&reserve_pattern(settings), name)
+    let pattern = reserve_pattern(settings);
+    matches(&pattern, name) || settings.builds_slice.as_ref().is_some_and(|parent| matches(&inside(parent, &pattern), name))
 }
 
-/// Every slice the watcher keeps: those matching the patterns, the slices
-/// of reserved runs, and the builds slice, so builds keep the low weight and
-/// stay inside the shared limit.
+/// Every slice that gets a share of the limit: those matching the patterns,
+/// the slices of reserved runs, and the one builds run in. The builds slice
+/// around them has the memory limit and no quota of its own, which would
+/// let builds use up the time of a reserved run.
 pub fn scan_watched(dir: &Path, settings: &AgentSlices) -> Result<Vec<Slice>, Error> {
     let mut patterns = settings.patterns.clone();
     patterns.push(reserve_pattern(settings));
-    patterns.extend(settings.builds_slice.clone());
-    scan(dir, &patterns)
+    let mut slices = scan(dir, &patterns)?;
+    if let Some(parent) = settings.builds_slice.as_ref().filter(|parent| dir.join(parent).is_dir()) {
+        slices.extend(scan(&dir.join(parent), &[work_slice(parent), inside(parent, &reserve_pattern(settings))])?);
+    }
+    Ok(slices)
+}
+
+/// The builds slice itself, for its weight; empty while there is none.
+fn scan_parent(dir: &Path, settings: &AgentSlices) -> Vec<Slice> {
+    scan(dir, settings.builds_slice.as_slice()).unwrap_or_default()
+}
+
+/// Take off a quota an earlier loadgate left on the builds slice, once the
+/// slices inside it have theirs.
+fn free_parent(dir: &Path, settings: &AgentSlices) -> Vec<Change> {
+    let capped = scan_parent(dir, settings).into_iter().filter(|parent| parent.quota_cores.is_some());
+    let ready = scan_watched(dir, settings)
+        .is_ok_and(|slices| slices.iter().filter(|s| in_builds(settings, &s.name)).all(|s| s.quota_cores.is_some()));
+    capped.filter(|_| ready).map(|parent| apply_one(&parent.name, "CPUQuota=".to_string())).collect()
 }
 
 /// Stop an empty slice and drop its runtime properties, so a slice left by a
@@ -258,20 +284,27 @@ fn apply_one(slice: &str, assignment: String) -> Change {
     }
 }
 
-/// systemd's CPUWeight when none is set.
+/// systemd's CPUWeight when none is set, and its highest.
 const DEFAULT_WEIGHT: u32 = 100;
+const TOP_WEIGHT: u32 = 10000;
 
 /// The weight a slice should have: the default for the slice under a live
 /// reservation (`reserved`), as for the slices of reserved runs, because a
 /// low weight would let other desktop work starve a run whose share is
 /// meant to be fixed; None (left alone) for an idle reserved-run slice; the
-/// configured low weight for the rest. The builds slice can be reserved, and
-/// goes back to the low weight when the reservation ends.
+/// configured low weight for the rest. A run reserved inside the builds
+/// slice needs both: the default weight for the builds slice, and the top
+/// weight against the builds beside it.
 fn wanted_weight(settings: &AgentSlices, name: &str, reserved: Option<&str>) -> Option<u32> {
+    let nested = in_builds(settings, name);
     if reserved == Some(name) {
+        Some(if nested { TOP_WEIGHT } else { DEFAULT_WEIGHT })
+    } else if nested {
         Some(DEFAULT_WEIGHT)
     } else if is_reserve_slice(settings, name) {
         None
+    } else if settings.builds_slice.as_deref() == Some(name) && reserved.is_some_and(|run| in_builds(settings, run)) {
+        Some(DEFAULT_WEIGHT)
     } else {
         Some(settings.cpu_weight)
     }
@@ -539,7 +572,8 @@ fn watch(interval: Duration) -> Result<bool, Error> {
         match scan_watched(&dir, &settings) {
             Ok(slices) => {
                 let held = reserved.as_ref().filter(|r| ended.as_ref().is_none_or(|e| e.id != r.id));
-                report(&apply_weights(&settings, &slices, held.map(|r| r.slice.as_str())));
+                let weighed = [scan_parent(&dir, &settings), slices.clone()].concat();
+                report(&apply_weights(&settings, &weighed, held.map(|r| r.slice.as_str())));
                 let rates = meter.sample(&slices, Instant::now());
                 if let Some(offload) = config.as_ref().map(|config| &config.offload).filter(|offload| offload.record) {
                     gauge.round(&dir, &slices, &settings, in_force.as_ref().map(|(cores, _)| *cores), &offload.busy);
@@ -556,6 +590,7 @@ fn watch(interval: Duration) -> Result<bool, Error> {
                         &mut ended,
                         &announce,
                     );
+                    report(&free_parent(&dir, &settings));
                 }
             }
             Err(err) => eprintln!("{err}"),
@@ -793,15 +828,24 @@ mod tests {
     }
 
     #[test]
-    fn a_reserved_builds_slice_gets_the_default_weight_until_the_reservation_ends() {
-        let settings = AgentSlices::default();
+    fn a_run_reserved_among_the_builds_outweighs_them_until_the_reservation_ends() {
+        let settings = AgentSlices { builds_slice: Some("builds.slice".into()), ..AgentSlices::default() };
         let low = Some(settings.cpu_weight);
+        let run = reserve_slice(&settings, 7, Some("builds.slice"));
+        assert_eq!(run, "builds-loadgate_reserve_7.slice");
+        assert!(is_reserve_slice(&settings, &run) && !is_reserve_slice(&settings, "builds-work.slice"));
         assert_eq!(wanted_weight(&settings, "builds.slice", None), low);
-        assert_eq!(wanted_weight(&settings, "builds.slice", Some("builds.slice")), Some(DEFAULT_WEIGHT));
-        assert_eq!(wanted_weight(&settings, "agents.slice", Some("builds.slice")), low);
-        let own = reserve_slice(&settings, 7);
+        assert_eq!(wanted_weight(&settings, "builds.slice", Some(&run)), Some(DEFAULT_WEIGHT));
+        assert_eq!(wanted_weight(&settings, "agents.slice", Some(&run)), low);
+        assert_eq!(wanted_weight(&settings, &run, Some(&run)), Some(TOP_WEIGHT));
+        assert_eq!(wanted_weight(&settings, &run, None), Some(DEFAULT_WEIGHT));
+        assert_eq!(wanted_weight(&settings, "builds-work.slice", Some(&run)), Some(DEFAULT_WEIGHT));
+        let own = reserve_slice(&settings, 7, None);
         assert_eq!(wanted_weight(&settings, &own, None), None);
         assert_eq!(wanted_weight(&settings, &own, Some(&own)), Some(DEFAULT_WEIGHT));
+        assert_eq!(wanted_weight(&settings, "builds.slice", Some(&own)), low);
+        assert_eq!(builds::slice_path(Path::new("/m"), &run), Path::new("/m/builds.slice").join(&run));
+        assert_eq!(builds::slice_path(Path::new("/m"), "agents.slice"), Path::new("/m/agents.slice"));
     }
 
     #[test]
@@ -811,7 +855,7 @@ mod tests {
         assert!(in_agent_slice(&settings, "/agents.slice/run-1.scope"));
         assert!(!in_agent_slice(&settings, "/app.slice/app-steam.scope"));
         assert!(!in_agent_slice(&settings, "/session.slice/org.gnome.Shell.scope"));
-        let reserved = format!("/{}/run.scope", reserve_slice(&settings, 3));
+        let reserved = format!("/{}/run.scope", reserve_slice(&settings, 3, None));
         assert!(!in_agent_slice(&settings, &reserved));
     }
 
@@ -865,7 +909,18 @@ mod tests {
         }
         std::fs::create_dir_all(dir.join("ide_daemon_2.scope")).unwrap();
         let found = scan(&dir, &words(&["agents.slice", "ide_daemon_*"])).unwrap();
+        let settings = AgentSlices {
+            patterns: words(&["agents.slice"]),
+            builds_slice: Some("builds.slice".into()),
+            ..AgentSlices::default()
+        };
+        assert_eq!(scan_watched(&dir, &settings).unwrap().len(), 1, "no builds yet");
+        for name in ["builds-work.slice", "builds-loadgate_reserve_7.slice", "builds-other.slice", "loadgate-build-1.scope"] {
+            std::fs::create_dir_all(dir.join("builds.slice").join(name)).unwrap();
+        }
+        let watched: Vec<String> = scan_watched(&dir, &settings).unwrap().into_iter().map(|slice| slice.name).collect();
         std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(watched, ["agents.slice", "builds-loadgate_reserve_7.slice", "builds-work.slice"]);
         let names: Vec<&str> = found.iter().map(|slice| slice.name.as_str()).collect();
         assert_eq!(names, ["agents.slice", "ide_daemon_1.slice"]);
         assert_eq!(found[0].weight, Some(20));
