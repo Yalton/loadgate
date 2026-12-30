@@ -825,8 +825,11 @@ it starts, with its final words:
   outside a running agent command (a build tool kept its path) is the real
   program at once.
 - **In front.** A listed program that the command text calls by its path
-  (`.venv/bin/pytest`) gets `loadgate offload run -- ` in front of it. One
-  called by path inside a script is not seen.
+  (`.venv/bin/pytest`) gets `loadgate offload run -- ` in front of it, and
+  so does a Python interpreter running a listed module
+  (`python3 -m unittest`), by path or by name. There is no stand-in for
+  `python3`: a build tool that follows the link to its end would take
+  loadgate for the interpreter. One called inside a script is not seen.
 
 A program that is not a listed check, or not in a repository with the
 `marker` file, is replaced by the real program at once: the next one of that

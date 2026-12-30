@@ -67,8 +67,11 @@ fn watched_text(command: &str, cwd: &Path, config: &Config) -> Option<String> {
     for call in signature::calls(command, &options).iter().rev() {
         // A program called by its name is left to the stand-ins: only the
         // shell knows whether the name is a function. One under `flock` is
-        // looked at together with its lock.
-        if call.program.contains('/') && !call.locked && judge::is_listed(&call.signature, None, settings, &rules) {
+        // looked at together with its lock. An interpreter running a listed
+        // module gets no stand-in: a build tool that follows a link named
+        // `python3` to its end would take loadgate for the interpreter.
+        let interpreter = call.program.starts_with("python") && !settings.stand_ins.contains(&call.program);
+        if (call.program.contains('/') || interpreter) && !call.locked && judge::is_listed(&call.signature, None, settings, &rules) {
             text.splice(call.at..call.at, front.chars());
             in_front = true;
         }
@@ -110,7 +113,11 @@ mod tests {
             front("cd é && A=1 .venv/bin/pytest -q 2>&1 | tail; ~/.cargo/bin/cargo test").as_deref(),
             Some("cd é && A=1 LG offload run -- .venv/bin/pytest -q 2>&1 | tail; LG offload run -- ~/.cargo/bin/cargo test")
         );
-        for untouched in ["cargo test", "flock /l .venv/bin/pytest", ".venv/bin/ruby x", "ls .venv/bin/pytest"] {
+        assert_eq!(
+            front("cd app && .venv/bin/python -m unittest discover -p 'test_*.py' && python3 -m unittest a.b").as_deref(),
+            Some("cd app && LG offload run -- .venv/bin/python -m unittest discover -p 'test_*.py' && LG offload run -- python3 -m unittest a.b")
+        );
+        for untouched in ["python3 x.py", ".venv/bin/python -c 'import unittest'", "python3 -m http.server", "cargo test", "flock /l .venv/bin/pytest", ".venv/bin/ruby x", "ls .venv/bin/pytest"] {
             assert_eq!(front(untouched), None, "{untouched}");
         }
         let timed = watched_text("time .venv/bin/pytest", Path::new("/nowhere"), &config).unwrap();
