@@ -40,6 +40,11 @@ pub fn send(check: &Check, host: &str, variables: &[(String, String)]) -> Result
     command.arg("-c").arg(format!("exec {offload} \"$@\"")).arg("sh").args(words(check, variables));
     // What the offload command starts here is not looked at again.
     command.stdin(Stdio::null()).stderr(Stdio::piped()).env(STAY_VARIABLE, "off");
+    // Said before the run starts, whose first output could come sooner.
+    eprintln!(
+        "loadgate: running on {host}, not on this machine; its error output comes with its normal output. To run it here: LOADGATE=local {}",
+        quote(&check.whole)
+    );
     let mut child = start(&mut command).map_err(|err| format!("the offload command did not start: {err}"))?;
     meter::forward_signals_to(child.id() as i32);
     // Written before the run ends: if this process is killed, the run must
@@ -47,10 +52,6 @@ pub fn send(check: &Check, host: &str, variables: &[(String, String)]) -> Result
     if let Some(mark) = sent_mark(&std::env::var("LOADGATE_METER").unwrap_or_default()) {
         let _ = std::fs::write(mark, "");
     }
-    eprintln!(
-        "loadgate: running on {host}, not on this machine; its error output comes with its normal output. To run it here: LOADGATE=local {}",
-        quote(&check.whole)
-    );
     let complained = relay_errors(&mut child, &settings.failure_prefix);
     let status = child.wait().map_err(|err| format!("cannot wait for the offload command: {err}"))?;
     let code = status.code().or_else(|| status.signal().map(|signal| 128 + signal)).unwrap_or(1);
