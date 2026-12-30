@@ -42,6 +42,8 @@ impl Pool {
             ("app/.venv/bin/pytest", cargo.as_str()),
             ("app/tools/all", "cargo test --all"),
             ("app/prepare", "exec env -u CARGO_BUILD_JOBS \"$@\""),
+            // For shells that have no `time` of their own.
+            ("bin/time", "shift; exec \"$@\""),
             ("bin/pool", pool),
         ] {
             std::fs::write(state.join(file), format!("#!/bin/sh\n{text}\n")).unwrap();
