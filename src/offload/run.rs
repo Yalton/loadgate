@@ -8,7 +8,7 @@ use super::judge::{free_host, is_listed, is_local, leaves_tree, sends_from, tree
 use super::log::{self, Line};
 use super::{send, stand_in};
 use crate::config::{Config, STAY_VARIABLE};
-use crate::ledger::{self, Ledger};
+use crate::ledger;
 use crate::meter::{self, Cost};
 use crate::seed::Rules;
 use crate::signature;
@@ -257,7 +257,7 @@ impl Check {
         if std::env::var("LOADGATE").is_ok_and(|value| value == "local") {
             return Err("LOADGATE=local".to_string());
         }
-        let ledger = ledger::state_dir().and_then(|dir| ledger::load(&dir)).unwrap_or_else(Ledger::default);
+        let ledger = ledger::state_dir().and_then(|dir| ledger::load(&dir)).unwrap_or_default();
         let why = self.work().fit(&Context { config: &self.config, ledger: &ledger, costs: &Costs::load() })?;
         if let Some(reason) = &self.stay {
             return Err(reason.clone());
