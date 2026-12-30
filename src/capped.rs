@@ -173,7 +173,7 @@ fn run_in_builds_slice(build: &builds::Build, cores: f64, command: &[String]) ->
     }
     let mut program: Vec<OsString> = ["nice", "-n", "19", "--"].iter().map(Into::into).collect();
     program.extend(command.iter().map(Into::into));
-    let scoped = match build.spawn(&program, &[format!("CPUQuota={}", quota(cores))]) {
+    let scoped = match build.spawn(None, &program, &[format!("CPUQuota={}", quota(cores))]) {
         Ok(scoped) => scoped,
         Err(reason) => {
             eprintln!("loadgate capped: running this command outside the builds slice: {reason}");

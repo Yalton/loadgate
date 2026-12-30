@@ -518,19 +518,26 @@ others with the usual controller, so the sum never goes above
 quota is only a ceiling, and the low agent weight would let other desktop
 work take the cores the run was given.
 
-With the builds slice on, the reservation is for the builds slice itself,
-so the reserved command stays under the memory limit for all builds. A
-cgroup sits in one place in the tree: a slice of its own with a memory
-limit of its own would let reserved runs and other builds together pass
-the limit, and a slice nested under the builds slice would be held by the
-builds slice's quota and its low weight. So the watcher holds the builds
-slice at exactly N cores, with the default weight while the reservation
-is live and the low weight again after it. The command runs in its own
-scope there with `CPUWeight=10000`, so other builds started meanwhile
-take only what it leaves of the N cores. The closing report reads the
-builds slice's counters, so it includes those other builds. The builds
-slice is never retired at the end. The free-memory check runs before the
-reservation is made, so a run waiting for memory holds no cores.
+With the builds slice on, the reserved run's slice lies inside it, as
+`builds-<reserve_slice_prefix>_<pid>.slice` (systemd puts `a-b.slice`
+under `a.slice`), and all other builds run beside it in
+`builds-work.slice`. A cgroup sits in one place in the tree, so this is
+the one arrangement in which the run has cores of its own and still counts
+under the one memory limit for all builds. It works because the outer
+slice has only the memory limit and a weight: a quota there would be
+shared by the run and the builds, so the watcher gives each slice inside
+it its own part of `max_cores` and takes off a quota an older version left
+on the outer one. While the reservation is live, the outer slice has the
+default weight and the run's slice weight 10000 inside it, so the builds
+beside it cannot take its cores either; after it the outer slice goes back
+to the low weight. The builds keep at least `builds.min_cores` (default 2)
+beside a reservation, and that much is kept free even when no build runs
+yet. The free-memory check runs before the reservation is made, so a run
+waiting for memory holds no cores.
+
+Until 2026-12-29 the reservation was for the builds slice as a whole. Every
+other build then ran inside the reserved cores: the builds of all agents
+were squeezed into them, and the measured run had to share them.
 
 The two processes share three files in `<state dir>/reserve/`:
 
@@ -554,7 +561,7 @@ The two processes share three files in `<state dir>/reserve/`:
    watcher writes none.
 2. It takes the lock, or names the reservation already running. It
    counts the other slices and refuses when they could not each keep
-   `min_cores` beside N cores.
+   `min_cores`, and the builds `builds.min_cores`, beside N cores.
 3. It writes the reservation and waits for the watcher. In its next round
    the watcher lowers the others, decreases first, and then sets the
    reserved slice to N. `set-property` works before the slice exists.
@@ -642,7 +649,7 @@ The `[builds]` table switches it on (`memory_max_gb` set). Then:
   `builds.signatures`. Segments sent elsewhere (the offload command, `ssh`)
   or run through `loadgate` itself do not count.
 - **Where it runs.** The meter starts the build with
-  `systemd-run --user --scope --slice=<builds.slice> --unit=loadgate-build-<pid>-<time>.scope`.
+  `systemd-run --user --scope --slice=<builds>-work.slice --unit=loadgate-build-<pid>-<time>.scope`.
   Build servers the build starts (VBCSCompiler, MSBuild nodes, Gradle and
   Kotlin daemons) are children of that scope and stay in the slice after
   the command ends, under the same limit. A server already running
@@ -661,10 +668,14 @@ The `[builds]` table switches it on (`memory_max_gb` set). Then:
   The meter sets the limits with `systemctl --user set-property
   --runtime` before a build when the slice does not show them, and the
   slice watcher puts them back while the slice runs. The watcher also keeps
-  the slice like an agent slice, with the low CPU weight and a share of
-  `agent_slices.max_cores`, so moving builds there does not take them out
-  of the CPU limit. When the slice does not exist yet, the meter starts it
-  empty (`systemctl --user start`), so the watcher sees it at once.
+  the low CPU weight on it. The builds themselves run in a slice inside it,
+  `builds-work.slice` for `builds.slice`, which gets a share of
+  `agent_slices.max_cores` like an agent slice and at least
+  `builds.min_cores`, so moving builds there does not take them out of the
+  CPU limit; a reserved run has a second slice beside it (see "Reserved
+  runs"). A `slice_max_cores` entry for builds names the inner slice. When
+  the inner slice does not exist yet, the meter starts it empty
+  (`systemctl --user start`), so the watcher sees it at once.
 - **Checking the limit took effect.** systemd accepts `MemoryMax` even
   when the user manager has no memory controller (it is not listed in
   `cgroup.controllers` of the user manager's cgroup, because it was not
@@ -696,8 +707,8 @@ The `[builds]` table switches it on (`memory_max_gb` set). Then:
   check, and its scope runs in the builds slice. `loadgate capped` keeps
   its CPU quota and `nice 19` on the scope, and stays the command's parent
   instead of replacing itself, so it can report the memory limit. `loadgate
-  reserve` reserves the builds slice itself (see "Reserved runs"). The
-  meter does not wrap `loadgate capped` or `loadgate reserve` again.
+  reserve` runs its command in a slice of its own inside the builds slice
+  (see "Reserved runs"). The meter does not wrap `loadgate capped` or `loadgate reserve` again.
 - **Before it starts.** The meter reads `MemAvailable` from
   `/proc/meminfo` and `some avg10` from `/proc/pressure/memory`. It starts
   the build at once with at least `start_free_gb` available and pressure at
@@ -956,6 +967,7 @@ check_seconds  = 5
 signatures     = []              # build signatures besides the compiled-in list
 move_running   = true            # the watcher moves build processes from agent slices
 move_every_seconds = 0.5         # how often it looks
+min_cores      = 2               # cores builds keep, also beside a reserved run
 processes      = ["cargo", "rustc", "dotnet build", "dotnet MSBuild.dll", "..."]  # default: config.rs DEFAULT_PROCESSES
 never_move     = ["rust-analyzer", "godot", "steam", "..."]                       # default: config.rs DEFAULT_NEVER_MOVE
 

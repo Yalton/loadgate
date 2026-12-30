@@ -72,6 +72,7 @@ capped_cores = 4
 # [builds]
 # memory_max_gb = 30    # hard limit for all builds together; a build over it is stopped
 # swap_max_gb = 2
+# min_cores = 2         # cores builds keep while a run has cores reserved
 "#;
 
 pub fn text(exe: &Path, link_exists: bool, config_path: Option<&Path>) -> String {

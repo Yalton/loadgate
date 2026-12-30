@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::GB;
+use super::{slice_path, work_slice, GB};
 const PAGE: u64 = 4096;
 const SAMPLE_EVERY: Duration = Duration::from_millis(250);
 
@@ -189,19 +189,19 @@ fn start_pipe() -> Option<(OwnedFd, OwnedFd)> {
     }
 }
 
-/// The `systemd-run` command line that runs `program` in `unit` inside the
-/// builds slice, through `loadgate scope-started FD`. systemd 254 and later
+/// The `systemd-run` command line that runs `program` in `unit` inside
+/// `slice`, through `loadgate scope-started FD`. systemd 254 and later
 /// expand `$VAR` in the command line unless told not to, which would change
 /// the command; an older systemd rejects the option and the build runs
 /// outside the slice. There is no `--collect`: a scope the kernel stopped for
 /// memory stays as failed with result `oom-kill` until `RunWatch::finish`
 /// has read it and reset it.
-fn scope_command(builds: &Builds, unit: &str, exe: &Path, fd: i32, program: &[OsString], properties: &[String]) -> Vec<OsString> {
+fn scope_command(slice: &str, unit: &str, exe: &Path, fd: i32, program: &[OsString], properties: &[String]) -> Vec<OsString> {
     let mut line: Vec<OsString> = ["systemd-run", "--user", "--scope", "--quiet", "--expand-environment=no"]
         .iter()
         .map(Into::into)
         .collect();
-    line.push(format!("--slice={}", builds.slice).into());
+    line.push(format!("--slice={slice}").into());
     line.push(format!("--unit={unit}").into());
     line.extend(properties.iter().map(|property| format!("--property={property}").into()));
     line.push("--".into());
@@ -227,10 +227,12 @@ impl Host for Linux {
         let dir = self.manager()?.join(&builds.slice);
         let running = dir.is_dir();
         set_properties(&builds.slice, &assignments(running.then_some(dir.as_path()), builds))?;
-        if !running {
-            // Start it empty, so the slice watcher sees it before the first
-            // build: `loadgate reserve` waits for its quota there.
-            systemctl(&["start", &builds.slice])?;
+        let work = work_slice(&builds.slice);
+        if !slice_path(self.manager()?, &work).is_dir() {
+            // Start it empty, and the slice around it with it, so the slice
+            // watcher sees it before the first build: `loadgate reserve`
+            // waits for its quota.
+            systemctl(&["start", &work])?;
         }
         match limit_missing(&dir, builds) {
             None => Ok(()),
@@ -238,13 +240,13 @@ impl Host for Linux {
         }
     }
 
-    fn spawn(&self, builds: &Builds, program: &[OsString], properties: &[String]) -> Result<Scoped, String> {
+    fn spawn(&self, slice: &str, program: &[OsString], properties: &[String]) -> Result<Scoped, String> {
         use std::os::fd::AsRawFd;
         let manager = self.manager()?.to_path_buf();
         let exe = std::env::current_exe().map_err(|err| format!("cannot find loadgate itself: {err}"))?;
         let (read, write) = start_pipe().ok_or("cannot make a pipe")?;
         let unit = unit_name();
-        let line = scope_command(builds, &unit, &exe, write.as_raw_fd(), program, properties);
+        let line = scope_command(slice, &unit, &exe, write.as_raw_fd(), program, properties);
         let mut command = Command::new(&line[0]);
         command.args(&line[1..]);
         let mut child = command.spawn().map_err(|err| format!("cannot start systemd-run: {err}"))?;
@@ -257,7 +259,7 @@ impl Host for Linux {
             let status = child.wait().map(|status| status.to_string()).unwrap_or_default();
             return Err(format!("systemd-run did not start the scope ({status})"));
         }
-        let dir = manager.join(&builds.slice).join(&unit);
+        let dir = slice_path(&manager, slice).join(&unit);
         Ok(Scoped {
             child,
             watch: Box::new(Sampler::start(dir, unit)),
@@ -578,14 +580,15 @@ pub fn find_builds(builds: &Builds, in_agent_slice: &dyn Fn(&str) -> bool, cache
 /// tried again with the processes still alive. Returns a line per group.
 pub fn move_builds(builds: &Builds, in_agent_slice: &dyn Fn(&str) -> bool, cache: &mut StatCache) -> Vec<String> {
     let mut lines = Vec::new();
+    let work = work_slice(&builds.slice);
     for group in find_builds(builds, in_agent_slice, cache) {
         let unit = format!("loadgate-moved-{}-{}.scope", group.root, micros());
         let description = format!("Build moved by loadgate: {} ({})", group.root_name, group.root);
-        let mut result = run_move(&unit, &builds.slice, &description, &group.pids);
+        let mut result = run_move(&unit, &work, &description, &group.pids);
         if result.is_err() {
             let alive: Vec<u32> = group.pids.iter().copied().filter(|pid| Path::new(&format!("/proc/{pid}")).exists()).collect();
             if !alive.is_empty() && alive != group.pids {
-                result = run_move(&unit, &builds.slice, &description, &alive);
+                result = run_move(&unit, &work, &description, &alive);
             }
         }
         lines.push(match result {
@@ -594,7 +597,7 @@ pub fn move_builds(builds: &Builds, in_agent_slice: &dyn Fn(&str) -> bool, cache
                 group.root_name,
                 group.root,
                 group.pids.len().saturating_sub(1),
-                builds.slice
+                work
             ),
             Err(err) => format!("could not move {} ({}): {err}", group.root_name, group.root),
         });
@@ -690,10 +693,10 @@ mod tests {
         let script = "echo \"$ORIGIN\" ${HOME:+x}";
         let program: Vec<OsString> = ["/bin/sh", "-c", script].iter().map(Into::into).collect();
         let properties = ["CPUQuota=400%".to_string()];
-        let line = scope_command(&Builds::default(), "u.scope", Path::new("/bin/loadgate"), 5, &program, &properties);
+        let line = scope_command("builds-work.slice", "u.scope", Path::new("/bin/loadgate"), 5, &program, &properties);
         let words: Vec<String> = line.iter().map(|word| word.to_string_lossy().into_owned()).collect();
         assert!(words.contains(&"--expand-environment=no".to_string()));
-        assert!(words.contains(&"--slice=builds.slice".to_string()) && words.contains(&"--unit=u.scope".to_string()));
+        assert!(words.contains(&"--slice=builds-work.slice".to_string()) && words.contains(&"--unit=u.scope".to_string()));
         assert!(words.contains(&"--property=CPUQuota=400%".to_string()), "{words:?}");
         assert!(!words.contains(&"--collect".to_string()), "the oom-kill result must outlive the scope");
         assert_eq!(&words[words.len() - 7..], ["/bin/loadgate", "scope-started", "5", "--", "/bin/sh", "-c", script]);

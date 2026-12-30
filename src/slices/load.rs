@@ -1,6 +1,7 @@
 //! How busy this machine is for agents: what the slice watcher sees each
 //! round, kept in one small file that other loadgate processes read.
 
+use super::builds::slice_path;
 use super::{is_reserve_slice, parse_usage_usec, Slice};
 use crate::config::{AgentSlices, Busy};
 use serde::{Deserialize, Serialize};
@@ -52,7 +53,7 @@ impl Gauge {
     pub fn round(&mut self, dir: &Path, slices: &[Slice], settings: &AgentSlices, limit: Option<f64>, busy: &Busy) {
         let mut counters = HashMap::new();
         for slice in slices {
-            let Ok(text) = std::fs::read_to_string(dir.join(&slice.name).join("cpu.stat")) else { continue };
+            let Ok(text) = std::fs::read_to_string(slice_path(dir, &slice.name).join("cpu.stat")) else { continue };
             // A reserved run is held to its own cores on purpose.
             let held = if is_reserve_slice(settings, &slice.name) { 0 } else { parse_throttled_usec(&text).unwrap_or(0) };
             counters.insert(slice.name.clone(), (parse_usage_usec(&text).unwrap_or(0), held));

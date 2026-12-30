@@ -73,6 +73,9 @@ pub struct Builds {
     pub never_move: Vec<String>,
     /// How often the watcher looks for build processes to move.
     pub move_every_seconds: f64,
+    /// Cores the builds keep under the shared limit of the agent slices,
+    /// also while a run has cores reserved.
+    pub min_cores: f64,
 }
 
 /// Build processes moved by default, see `Builds::processes`.
@@ -161,6 +164,7 @@ impl Default for Builds {
             processes: words(DEFAULT_PROCESSES),
             never_move: words(DEFAULT_NEVER_MOVE),
             move_every_seconds: 0.5,
+            min_cores: 2.0,
         }
     }
 }
@@ -186,6 +190,7 @@ struct RawBuilds {
     processes: Option<Vec<String>>,
     never_move: Option<Vec<String>>,
     move_every_seconds: Option<f64>,
+    min_cores: Option<f64>,
 }
 
 impl RawBuilds {
@@ -229,6 +234,7 @@ impl RawBuilds {
             check_seconds: at_least("check_seconds", self.check_seconds.unwrap_or(defaults.check_seconds), 0.1)?,
             signatures: self.signatures.unwrap_or_default(),
             move_running: self.move_running.unwrap_or(defaults.move_running),
+            min_cores: at_least("min_cores", self.min_cores.unwrap_or(defaults.min_cores), 0.01)?,
             processes: self.processes.unwrap_or(defaults.processes),
             never_move: self.never_move.unwrap_or(defaults.never_move),
             move_every_seconds: at_least(
@@ -266,10 +272,12 @@ pub struct AgentSlices {
     /// knows whatever the patterns say. Underscores only: a dash would nest
     /// the slice under another one.
     pub reserve_slice_prefix: String,
-    /// The builds slice when `[builds]` is on: the watcher keeps it like an
-    /// agent slice, so builds stay inside the weight and the shared limit.
+    /// The builds slice when `[builds]` is on: the watcher keeps the slices
+    /// inside it like agent slices, so builds stay inside the shared limit.
     /// Set from the `[builds]` table, not a key of `[agent_slices]`.
     pub builds_slice: Option<String>,
+    /// `builds.min_cores`, set with `builds_slice`.
+    pub builds_min_cores: f64,
     /// A higher shared limit while nobody is at the desktop. None: off.
     pub away: Option<Away>,
 }
@@ -315,6 +323,7 @@ impl Default for AgentSlices {
             reserve_max_minutes: 15.0,
             reserve_slice_prefix: "loadgate_reserve".to_string(),
             builds_slice: None,
+            builds_min_cores: Builds::default().min_cores,
             away: None,
         }
     }
@@ -424,6 +433,7 @@ impl RawAgentSlices {
             reserve_max_minutes,
             reserve_slice_prefix,
             builds_slice: None,
+            builds_min_cores: Builds::default().min_cores,
             away: self.away.map(|away| away.resolve(max_cores)).transpose()?,
         })
     }
@@ -495,6 +505,7 @@ impl Config {
             ));
         }
         agent_slices.builds_slice = builds.enabled().then(|| builds.slice.clone());
+        agent_slices.builds_min_cores = builds.min_cores;
         Ok(Config {
             load_threshold: raw.load_threshold.unwrap_or(defaults.load_threshold),
             heavy_cpu_seconds: raw.heavy_cpu_seconds.unwrap_or(defaults.heavy_cpu_seconds),
@@ -732,6 +743,9 @@ min_cores = 0.5
         assert_eq!(config.builds.swap_max_gb, Some(2.0));
         assert_eq!(config.builds.signatures, ["just build"]);
         assert_eq!(config.agent_slices.builds_slice.as_deref(), Some("builds.slice"));
+        assert_eq!(config.agent_slices.builds_min_cores, 2.0);
+        let more = Config::from_toml("[builds]\nmin_cores = 3\n", 8).unwrap();
+        assert_eq!(more.agent_slices.builds_min_cores, 3.0);
     }
 
     #[test]
@@ -742,6 +756,7 @@ min_cores = 0.5
             "[builds]\nstart_free_gb = 4\nrefuse_free_gb = 8\n",
             "[builds]\ncheck_seconds = 0\n",
             "[builds]\nmove_every_seconds = 0.01\n",
+            "[builds]\nmin_cores = 0\n",
             "[builds]\nslice = \"a-b.slice\"\n",
             "[builds]\nslice = \"builds\"\n",
             "[builds]\nmemory_maximum = 3\n",

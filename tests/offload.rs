@@ -231,6 +231,7 @@ fn the_real_program_runs_whatever_is_wrong_with_loadgate() {
             .env("LOADGATE_STATE_DIR", &pool.0)
             .env("XDG_CONFIG_HOME", pool.0.join("config"))
             .env_remove("LOADGATE_CONFIG")
+            .env_remove("LOADGATE_METER")
             .current_dir(pool.0.join("app"))
             .stdin(Stdio::null());
         setup(&mut command);
