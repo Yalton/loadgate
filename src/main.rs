@@ -119,6 +119,14 @@ fn started_as_shell_wrapper() -> bool {
         .unwrap_or(false)
 }
 
+/// The name the binary was started under when that is not one of its own:
+/// a stand-in for another program (see `offload`).
+fn other_name() -> Option<std::ffi::OsString> {
+    let name = std::env::args_os().next()?;
+    let base = std::path::Path::new(&name).file_name()?.to_string_lossy().into_owned();
+    (!base.starts_with("loadgate")).then_some(name)
+}
+
 /// The single invocation argument, kept as given even if it is not UTF-8.
 fn shell_wrapper(arguments: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
     let invocation: Vec<String> = arguments.map(|argument| argument.to_string_lossy().into_owned()).collect();
@@ -135,7 +143,11 @@ fn main() -> ExitCode {
     if started_as_shell_wrapper() {
         return shell_wrapper(std::env::args_os().skip(1));
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(name) = other_name() {
+        let arguments: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        return ExitCode::from(offload::as_stand_in(&name, &arguments));
+    }
+    let args: Vec<String> = std::env::args_os().skip(1).map(|word| word.to_string_lossy().into_owned()).collect();
     match parse(&args) {
         Ok(Command::Help) => {
             print!("{HELP}");

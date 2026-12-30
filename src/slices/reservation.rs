@@ -82,9 +82,7 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
 /// Write through a temporary file and a rename, so a reader never sees half.
 fn write_json<T: Serialize>(dir: &Path, name: &str, value: &T) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    let temporary = dir.join(format!(".{name}.{}", std::process::id()));
-    std::fs::write(&temporary, serde_json::to_string(value)?)?;
-    std::fs::rename(&temporary, dir.join(name))
+    crate::ledger::replace(&dir.join(name), &serde_json::to_string(value)?)
 }
 
 pub fn read_reservation(dir: &Path) -> Option<Reservation> {

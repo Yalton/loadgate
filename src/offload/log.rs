@@ -2,10 +2,12 @@
 //! were found to be (`report`), and the same decision worked out again from
 //! `runs.log` (`replay`).
 
-use super::{judge, Context, Judged};
+use super::costs::Costs;
+use super::judge::{self, Context};
 use crate::config::Config;
 use crate::ledger::{self, Ledger, Record};
 use crate::meter::Cost;
+use crate::slices::load::Load;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -21,8 +23,9 @@ List the check commands ([offload] table) that would have run on a free host.
 Nothing is sent: these are lists to judge the choice by.
 
   report         As logged while each command ran (default)
-  replay         Worked out again from runs.log with today's settings; hosts
-                 and the extra check are not asked
+  replay         Worked out again from the commands in runs.log with today's
+                 settings, as if the machine had always been busy and a host
+                 free; checks started by scripts are not seen
   --since TIME   Only commands started in this time: 90s, 15m, 24h, 7d
   --json         One JSON object per line, commands that stay here included
 ";
@@ -40,6 +43,12 @@ pub struct Line {
     /// False when the command has other costly parts: the cost is theirs too.
     #[serde(default)]
     pub alone: bool,
+    /// The lock file of a `flock` in front of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock: Option<String>,
+    /// How busy the machine was when it started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load: Option<Load>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     pub wall: f64,
@@ -48,26 +57,19 @@ pub struct Line {
 }
 
 impl Line {
-    /// `host` is None when nobody asked for one, or no answer came before
-    /// the command ended.
-    pub fn new(cmd: &str, cwd: &Path, judged: Judged, host: Option<Result<String, String>>, cost: Cost) -> Line {
-        let (send, reason, host) = match (judged.verdict, host) {
-            (Err(reason), _) => (false, reason, None),
-            (Ok(_), Some(Err(reason))) => (false, reason, None),
-            (Ok(why), Some(Ok(host))) => (true, why, Some(host)),
-            (Ok(why), None) => (true, why, None),
-        };
-        let root = crate::signature::repository_root(&judged.dir);
+    pub fn new(cmd: &str, cwd: &Path, signature: &str, send: bool, reason: String, cost: Cost) -> Line {
         Line {
             t: cost.t,
-            root: root.map(|root| root.to_string_lossy().into_owned()),
+            root: None,
             cwd: cwd.to_string_lossy().into_owned(),
             cmd: cmd.chars().take(MAX_COMMAND).collect(),
-            signature: judged.signature,
+            signature: signature.to_string(),
             send,
             reason,
-            alone: judged.alone,
-            host,
+            alone: true,
+            lock: None,
+            load: None,
+            host: None,
             wall: cost.wall,
             cpu: cost.cpu,
             status: cost.status,
@@ -105,15 +107,27 @@ pub fn replay(text: &str, since: f64, config: &Config) -> Vec<Line> {
     let mut records: Vec<Record> = text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
     records.sort_by(|a, b| a.t.total_cmp(&b.t));
     let mut ledger = Ledger::default();
+    let mut costs = Costs::default();
     let mut lines = Vec::new();
     for record in &records {
         // A worktree that is gone since: its repository stands in for it.
         let place = [&record.cwd, &record.root].into_iter().flatten().map(Path::new).find(|path| path.is_dir());
-        if let Some(cwd) = place.filter(|_| record.t >= since) {
-            let cost =
-                Cost { t: record.t, wall: record.wall, cpu: record.user + record.sys, status: record.status };
-            for judged in judge(&record.cmd, &Context { config, ledger: &ledger, cwd }) {
-                lines.push(Line::new(&record.cmd, cwd, judged, None, cost));
+        let cpu = record.user + record.sys;
+        let cost = Cost { t: record.t, wall: record.wall, cpu, status: record.status };
+        let context = Context { config, ledger: &ledger, costs: &costs };
+        let judged = place.map(|cwd| judge::from_text(&record.cmd, cwd, &context)).unwrap_or_default();
+        for judged in judged {
+            let root = crate::signature::repository_root(&judged.dir).map(|root| root.to_string_lossy().into_owned());
+            if let (true, Some(root), Some(words)) = (judged.alone, &root, &judged.words) {
+                costs.add(root, words, record.t, cpu);
+            }
+            if record.t >= since {
+                let (send, reason) = match judged.verdict {
+                    Ok(why) => (true, why),
+                    Err(reason) => (false, reason),
+                };
+                let line = Line::new(&record.cmd, &judged.dir, &judged.signature, send, reason, cost);
+                lines.push(Line { root, alone: judged.alone, ..line });
             }
         }
         ledger.add(record);
@@ -242,6 +256,8 @@ mod tests {
             send,
             reason: reason.to_string(),
             alone: true,
+            lock: None,
+            load: None,
             host: None,
             wall: 1.0,
             cpu,
@@ -257,22 +273,5 @@ mod tests {
         assert!(text.contains("2 would have been sent") && text.contains("1 of them light"), "{text}");
         assert_eq!(text.lines().filter(|line| line.starts_with('!')).count(), 1, "{text}");
         assert!(text.contains("2 (1 heavy, 0.1 CPU hours)  light\n"), "{text}");
-    }
-
-    #[test]
-    fn no_free_host_means_it_runs_here() {
-        let judged = Judged {
-            signature: "cargo test".to_string(),
-            dir: "/nowhere".into(),
-            alone: true,
-            place: None,
-            verdict: Ok("listed as heavy".to_string()),
-        };
-        let cost = Cost { t: 0.0, wall: 1.0, cpu: 1.0, status: 0 };
-        let line = |host| Line::new("cargo test", Path::new("/nowhere"), judged.clone(), host, cost);
-        assert!(!line(Some(Err("no host is free".to_string()))).send);
-        let sent = line(Some(Ok("box".to_string())));
-        assert!(sent.send && sent.host.as_deref() == Some("box"));
-        assert!(line(None).send, "the command ended before the answer");
     }
 }

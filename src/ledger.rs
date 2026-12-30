@@ -356,14 +356,18 @@ pub fn load(dir: &Path) -> Option<Ledger> {
     }
 }
 
-fn write_ledger(dir: &Path, ledger: &Ledger) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec(ledger).map_err(std::io::Error::other)?;
-    let temporary = dir.join(format!(".ledger.json.{}.tmp", std::process::id()));
-    let result = std::fs::write(&temporary, bytes).and_then(|()| std::fs::rename(&temporary, dir.join("ledger.json")));
+/// Write a file aside and rename it, so a reader never sees half of it.
+pub fn replace(file: &Path, text: &str) -> std::io::Result<()> {
+    let temporary = file.with_extension(format!("{}.tmp", std::process::id()));
+    let result = std::fs::write(&temporary, text).and_then(|()| std::fs::rename(&temporary, file));
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }
     result
+}
+
+fn write_ledger(dir: &Path, ledger: &Ledger) -> std::io::Result<()> {
+    replace(&dir.join("ledger.json"), &serde_json::to_string(ledger).map_err(std::io::Error::other)?)
 }
 
 /// Merge the records added to `runs.log` since the last fold into

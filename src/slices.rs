@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 pub mod builds;
 mod limit;
+pub mod load;
 mod presence;
 pub mod reservation;
 pub mod reserve;
@@ -491,6 +492,7 @@ fn watch(interval: Duration) -> Result<bool, Error> {
     let dir = locate()?;
     let mut settings = load_settings()?;
     let mut meter = Meter::default();
+    let mut gauge = load::Gauge::default();
     let monitor = presence::Monitor::start();
     let state = reservation::dir();
     let mut ended: Option<Ended> = None;
@@ -519,7 +521,8 @@ fn watch(interval: Duration) -> Result<bool, Error> {
             Ok(fresh) => settings = fresh,
             Err(err) => eprintln!("keeping the last good configuration: {err}"),
         }
-        let kept = Config::load().ok().and_then(|config| builds::keep_slice(&config.builds));
+        let config = Config::load().ok();
+        let kept = config.as_ref().and_then(|config| builds::keep_slice(&config.builds));
         if let Some(line) = kept.as_ref().filter(|line| last_kept.as_ref() != Some(*line)) {
             println!("{line}");
         }
@@ -538,6 +541,9 @@ fn watch(interval: Duration) -> Result<bool, Error> {
                 let held = reserved.as_ref().filter(|r| ended.as_ref().is_none_or(|e| e.id != r.id));
                 report(&apply_weights(&settings, &slices, held.map(|r| r.slice.as_str())));
                 let rates = meter.sample(&slices, Instant::now());
+                if let Some(offload) = config.as_ref().map(|config| &config.offload).filter(|offload| offload.record) {
+                    gauge.round(&dir, &slices, &settings, in_force.as_ref().map(|(cores, _)| *cores), &offload.busy);
+                }
                 if let Some((limit, _)) = in_force.clone() {
                     let announce = |ended: &Option<Ended>| beat(None, ended, &in_force);
                     answer = keep_limit(

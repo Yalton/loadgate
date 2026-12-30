@@ -12,7 +12,7 @@ mod place;
 mod tokens;
 
 use place::{place, Surroundings};
-pub use place::Place;
+pub use place::{calls, Place};
 use tokens::{tokenize, Token, Word};
 
 /// Why a segment is never denied.
@@ -422,8 +422,7 @@ fn analyze_segment(all_words: &[&Word], options: &Options) -> SegmentResult {
         } else {
             1
         };
-        let mut taken = 0;
-        for word in arguments {
+        for (taken, word) in arguments.iter().enumerate() {
             let pair = taken == 1
                 && TWO_WORD_PAIRS
                     .iter()
@@ -433,7 +432,6 @@ fn analyze_segment(all_words: &[&Word], options: &Options) -> SegmentResult {
             }
             signature.push(' ');
             signature.push_str(&word.text);
-            taken += 1;
         }
         if let Some((_, counted)) = counted_options {
             let before_terminator = arguments.iter().take_while(|word| word.text != "--");

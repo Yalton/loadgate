@@ -64,7 +64,7 @@ impl fmt::Display for Error {
 
 fn parse_cores(text: &str) -> Result<f64, Error> {
     match text.parse::<f64>() {
-        Ok(cores) if cores.is_finite() && cores >= 0.01 && cores <= 4096.0 => Ok(cores),
+        Ok(cores) if (0.01..=4096.0).contains(&cores) => Ok(cores),
         _ => Err(Error::Usage(format!(
             "--cores must be a number of cores such as 2 or 1.5, not '{text}'"
         ))),
@@ -146,6 +146,7 @@ pub fn run(args: &[String]) -> Result<u8, Error> {
         }
         Parsed::Run(request) => request,
     };
+    std::env::set_var(crate::config::STAY_VARIABLE, "it runs under loadgate capped");
     let config = Config::load();
     let cores = match (request.cores, &config) {
         (Some(cores), _) => cores,

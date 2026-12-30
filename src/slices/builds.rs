@@ -177,6 +177,15 @@ pub(crate) fn listed_as(signature: &str, listed: &str) -> bool {
     signature == listed || signature.strip_prefix(listed).is_some_and(|rest| rest.starts_with(' '))
 }
 
+/// Memory available for new work, in GB; None when it cannot be read.
+pub fn free_gb() -> Option<f64> {
+    #[cfg(target_os = "linux")]
+    let available = std::fs::read_to_string("/proc/meminfo").ok().as_deref().and_then(linux::parse_available);
+    #[cfg(not(target_os = "linux"))]
+    let available: Option<u64> = None;
+    available.map(|bytes| bytes as f64 / GB)
+}
+
 /// Whether a command is a build. Segments sent elsewhere (the offload
 /// command, ssh) or already run through loadgate are not builds here.
 pub fn kind(analysis: &Analysis, signatures: &[String]) -> Kind {

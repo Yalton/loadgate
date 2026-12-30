@@ -97,7 +97,7 @@ impl fmt::Display for Error {
 
 fn parse_number(flag: &str, text: &str) -> Result<f64, Error> {
     match text.parse::<f64>() {
-        Ok(value) if value.is_finite() && value >= 0.01 && value <= 4096.0 => Ok(value),
+        Ok(value) if (0.01..=4096.0).contains(&value) => Ok(value),
         _ => Err(Error::Usage(format!("{flag} must be a number such as 4 or 1.5, not '{text}'"))),
     }
 }
@@ -600,6 +600,8 @@ fn start(made: &Made, build: Option<&builds::Build>, command: &[String]) -> Resu
 
 /// Make the reservation and run the command; returns its exit status.
 fn run(request: Request) -> Result<u8, Error> {
+    // The run asked for cores of this machine: no check in it goes elsewhere.
+    std::env::set_var(crate::config::STAY_VARIABLE, "it runs in a reservation");
     let build = build_plan();
     let text = quote(&request.command);
     if let Some(build) = &build {
