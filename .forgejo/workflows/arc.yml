@@ -23,7 +23,7 @@ jobs:
           go-version: stable
           cache: false
       - name: Install arc
-        run: go install github.com/Yalton/arc/cmd/arc@v0.3.15
+        run: go install github.com/Yalton/arc/cmd/arc@v0.5.0
       - name: arc gate (pull request)
         env:
           NO_LEAKS_NAMES: ${{ secrets.NO_LEAKS_NAMES || vars.NO_LEAKS_NAMES }} # the owner's names for arc's leaks check; never committed
