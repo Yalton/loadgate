@@ -146,7 +146,6 @@ pub fn run(args: &[String]) -> Result<u8, Error> {
         }
         Parsed::Run(request) => request,
     };
-    std::env::set_var(crate::config::STAY_VARIABLE, "it runs under loadgate capped");
     let config = Config::load();
     let cores = match (request.cores, &config) {
         (Some(cores), _) => cores,

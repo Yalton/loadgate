@@ -1,16 +1,16 @@
-//! Which check commands (tests, lints, format checks) could run on a free
-//! host instead of this machine. The answer is written to `offload.log`; in
-//! send mode the picked commands of the listed repositories are also run
-//! there. See docs/design.md section "Offload".
+//! Heavy check commands (tests, lints, format checks) belong on a server.
+//! They are refused here with the command that runs them there, unless they
+//! have a reason from the settings to run on this machine; each is written
+//! to `offload.log`. See docs/design.md section "Offload".
 //!
 //! Which files mark a repository as set up, which commands count and how a
-//! free host is found all come from the `[offload]` table; nothing about a
+//! server is reached all come from the `[offload]` table; nothing about a
 //! particular pool is known here.
 //!
 //! This file is the meter's side: it puts loadgate where it sees each
 //! program of an agent's command (`run`).
 
-use crate::config::{Config, STAY_VARIABLE};
+use crate::config::{Config, HERE_VARIABLE};
 use crate::meter::Observation;
 use crate::seed::Rules;
 use crate::signature;
@@ -19,10 +19,10 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 mod costs;
+mod here;
 mod judge;
 pub mod log;
 mod run;
-mod send;
 mod stand_in;
 
 pub use run::as_stand_in;
@@ -32,6 +32,7 @@ pub fn command(args: &[String]) -> u8 {
     match args.first().map(String::as_str) {
         // Its words are taken as they were given, text or not.
         Some("run") => run::command(std::env::args_os().skip(3).collect::<Vec<OsString>>()),
+        Some("wait-for-game") => here::wait_command(args.get(1)),
         _ => log::command(args),
     }
 }
@@ -43,15 +44,21 @@ pub fn observe(command: &str, cwd: Option<PathBuf>) -> Observation {
         .ok()
         .filter(|config| config.offload.record || config.agent_memory.is_some())
         .and_then(|config| watched_text(command, &cwd.unwrap_or_default(), &config));
-    let sent = instead.is_some();
+    let watched = instead.is_some();
     Observation {
         instead,
         ended: Box::new(move |_| {
-            let mark = run::sent_mark(&std::process::id().to_string()).filter(|_| sent);
-            // Part of it ran elsewhere: its cost here says nothing.
+            let mark = run::refused_mark(&std::process::id().to_string()).filter(|_| watched);
+            // Part of it did not run: its cost says nothing.
             !mark.is_some_and(|mark| std::fs::remove_file(mark).is_ok())
         }),
     }
+}
+
+/// The name in the first `LOADGATE_HERE=NAME` of a command's text.
+fn named_reason(command: &str) -> Option<&str> {
+    let (_, rest) = command.split_once(HERE_VARIABLE)?;
+    rest.strip_prefix('=')?.split(|c: char| !(c.is_ascii_alphanumeric() || "-_".contains(c))).next()
 }
 
 fn watched_text(command: &str, cwd: &Path, config: &Config) -> Option<String> {
@@ -81,18 +88,14 @@ fn watched_text(command: &str, cwd: &Path, config: &Config) -> Option<String> {
         return None;
     }
     let path = stand_ins.map(|dir| format!("PATH={}:\"$PATH\" ", quote(&[dir.to_string_lossy().into_owned()])));
-    let mut words = command.split(|c: char| !(c.is_ascii_alphanumeric() || "_-.".contains(c)));
-    let timed = words.any(|word| settings.timing_words.iter().any(|timing| timing == word));
-    let stay = match std::env::var(STAY_VARIABLE).unwrap_or_default() {
-        _ if timed => Some(format!(" {STAY_VARIABLE}='its command times something'")),
-        inherited if inherited == "its command times something" => Some(format!(" {STAY_VARIABLE}=")),
-        _ => None,
-    };
+    let waits = named_reason(command)
+        .filter(|name| settings.refuse && settings.reasons.iter().any(|reason| reason.waits_for_game && reason.name == *name))
+        .map(|name| format!("{} || exit {}; ", quote(&[program.to_string_lossy().into_owned(), "offload".into(), "wait-for-game".into(), name.into()]), crate::slices::builds::REFUSED));
     Some(format!(
-        "export {}LOADGATE_METER={}{}; {}",
+        "export {}LOADGATE_METER={}; {}{}",
         path.unwrap_or_default(),
         std::process::id(),
-        stay.unwrap_or_default(),
+        waits.unwrap_or_default(),
         text.into_iter().collect::<String>()
     ))
 }
@@ -120,7 +123,7 @@ mod tests {
         for untouched in ["python3 x.py", ".venv/bin/python -c 'import unittest'", "python3 -m http.server", "cargo test", "flock /l .venv/bin/pytest", ".venv/bin/ruby x", "ls .venv/bin/pytest"] {
             assert_eq!(front(untouched), None, "{untouched}");
         }
-        let timed = watched_text("time .venv/bin/pytest", Path::new("/nowhere"), &config).unwrap();
-        assert!(timed.contains("LOADGATE_OFFLOAD='its command times something'; "), "{timed}");
+        assert_eq!(named_reason("cd x && LOADGATE_HERE=display ./shoot"), Some("display"));
+        assert_eq!(named_reason("LOADGATE_HERE='$X' ./shoot"), Some(""));
     }
 }

@@ -590,8 +590,6 @@ fn start(made: &Made, build: Option<&builds::Build>, command: &[String]) -> Resu
 
 /// Make the reservation and run the command; returns its exit status.
 fn run(request: Request) -> Result<u8, Error> {
-    // The run asked for cores of this machine: no check in it goes elsewhere.
-    std::env::set_var(crate::config::STAY_VARIABLE, "it runs in a reservation");
     let build = build_plan();
     let text = quote(&request.command);
     if let Some(build) = &build {

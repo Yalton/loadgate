@@ -52,7 +52,7 @@ cargo test && cargo build --release && ./target/release/loadgate --help
 | `loadgate shell INVOCATION` | Meter one shell invocation; this is what `CLAUDE_CODE_SHELL_PREFIX` points at |
 | `loadgate capped [--cores N] -- CMD` | Run CMD locally at low priority on a few cores |
 | `loadgate reserve --cores N [--minutes M] [--json] -- CMD` | Run CMD with exactly N cores of the shared agent-slice limit, for timed runs |
-| `loadgate offload [report\|replay] [--since 24h] [--json]` | Check commands that would have run on a free host (`[offload]`) |
+| `loadgate offload [report\|replay] [--since 24h] [--json]` | Check commands that belong on a server (`[offload]`) |
 | `loadgate install [--apply [--record-only]]` | Print, or make, the Claude Code settings changes |
 | `loadgate install-backstop [--max-cores N] [--cpu-weight N] [--allowed-cpus LIST]` | Write the `agents.slice` unit and print the session wrapper |
 | `loadgate slices [status\|apply\|watch\|install] [--json]` | Keep the low CPU weight, and an optional shared core limit, on agent slices of any name |
@@ -325,19 +325,21 @@ next input. What counts is decided by commands you configure;
 `docs/examples/desktop-in-use.sh` is one for PipeWire, PulseAudio and
 Steam. See `docs/design.md`, "Away from the desktop".
 
-### Checks a free host could run
+### Heavy checks go to a server
 
 `[offload]` (off by default) finds the heavy test, lint and format-check
-commands that another machine could run from a copy of the working tree, and
-only while this one is busy with agent work. With `stand_ins` it also sees
-the checks that scripts start: links named `cargo`, `pytest` and so on, first
-in the PATH of agent commands only. It can only record them (`mode = "record"`): every command still runs here, and
-`loadgate offload` lists what would have been sent, to which host, and which
-picks were wrong. With `mode = "send"` it runs them there for the
-repositories you list, says so in one line, and falls back to this machine
-when the pool fails. `loadgate offload replay` works the list out from past runs. A
-file you name marks the repositories that are set up, and two commands you
-configure say whether a host is free. See `docs/design.md`, "Offload".
+commands of agents that a server could run from a copy of the working tree,
+and refuses them here (`mode = "refuse"`) with the exact command that runs
+them there. With `stand_ins` it also sees the checks that scripts start:
+links named `cargo`, `pytest` and so on, first in the PATH of agent commands
+only. What you start yourself is not touched.
+
+You list the reasons for which a command may run here all the same, each
+with an end date if you like. An agent names one in front of the command
+(`LOADGATE_HERE=display cargo test`), and each use is logged. Jobs that need
+the screen can wait until a game has ended. `mode = "record"` only writes
+down what would be refused; `loadgate offload` shows it. See
+`docs/design.md`, "Offload".
 
 ### A fixed share for one timed run
 

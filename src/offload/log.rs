@@ -7,7 +7,6 @@ use super::judge::{self, Context};
 use crate::config::Config;
 use crate::ledger::{self, Record};
 use crate::meter::Cost;
-use crate::slices::load::Load;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -19,13 +18,12 @@ const MAX_COMMAND: usize = 500;
 const USAGE: &str = "\
 Usage: loadgate offload [report|replay] [--since 24h] [--json]
 
-List the check commands ([offload] table) that would have run on a free host.
-Nothing is sent: these are lists to judge the choice by.
+List the heavy check commands ([offload] table): those that belong on a
+server, and why the others ran here.
 
   report         As logged while each command ran (default)
   replay         Worked out again from the commands in runs.log with today's
-                 settings, as if the machine had always been busy and a host
-                 free; checks started by scripts are not seen
+                 settings; checks started by scripts are not seen
   --since TIME   Only commands started in this time: 90s, 15m, 24h, 7d
   --json         One JSON object per line, commands that stay here included
 ";
@@ -37,20 +35,15 @@ pub struct Line {
     pub cwd: String,
     pub cmd: String,
     pub signature: String,
-    /// It would have been sent.
+    /// It belongs on a server.
     pub send: bool,
+    /// It did not run here.
+    #[serde(default)]
+    pub refused: bool,
     pub reason: String,
     /// False when the command has other costly parts: the cost is theirs too.
     #[serde(default)]
     pub alone: bool,
-    /// The lock file of a `flock` in front of it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lock: Option<String>,
-    /// How busy the machine was when it started.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub load: Option<Load>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host: Option<String>,
     pub wall: f64,
     pub cpu: f64,
     pub status: i32,
@@ -65,11 +58,9 @@ impl Line {
             cmd: cmd.chars().take(MAX_COMMAND).collect(),
             signature: signature.to_string(),
             send,
+            refused: false,
             reason,
             alone: true,
-            lock: None,
-            load: None,
-            host: None,
             wall: cost.wall,
             cpu: cost.cpu,
             status: cost.status,
@@ -136,13 +127,15 @@ pub fn replay(text: &str, since: f64, config: &Config) -> Vec<Line> {
 fn render(lines: &[Line], min_cpu: f64) -> String {
     let mut out = String::new();
     let sent: Vec<&Line> = lines.iter().filter(|line| line.send).collect();
-    let wrong = sent.iter().filter(|line| line.cpu < min_cpu).count();
+    let wrong = sent.iter().filter(|line| !line.refused && line.cpu < min_cpu).count();
+    let refused = sent.iter().filter(|line| line.refused).count();
     let total = sent.iter().fold(0.0, |sum, line| sum + line.cpu);
     out.push_str(&format!(
-        "{} check commands in repositories set up for offloading; {} would have been sent ({:.1} CPU hours), {} of them light (under {:.0} CPU s, marked !); + marks a cost shared with other parts of the command\n\n",
+        "{} check commands; {} belong on a server ({:.1} CPU hours spent here), {} refused (marked x), {} light (under {:.0} CPU s, marked !); + marks a cost shared with other parts of the command\n\n",
         lines.len(),
         sent.len(),
         total / 3600.0,
+        refused,
         wrong,
         min_cpu,
     ));
@@ -150,14 +143,13 @@ fn render(lines: &[Line], min_cpu: f64) -> String {
         let repository = line.root.as_deref().and_then(|root| root.rsplit('/').next()).unwrap_or("-");
         let command: String = line.cmd.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(110).collect();
         out.push_str(&format!(
-            "{}{} {} {:>6.0} CPU s {:>5.0} s  {:<12} {:<12} {command}\n",
-            if line.cpu < min_cpu { '!' } else { ' ' },
+            "{}{} {} {:>6.0} CPU s {:>5.0} s  {:<12} {command}\n",
+            if line.refused { 'x' } else if line.cpu < min_cpu { '!' } else { ' ' },
             if line.alone { ' ' } else { '+' },
             ledger::local_time(line.t),
             line.cpu,
             line.wall,
             repository,
-            line.host.as_deref().unwrap_or("-"),
         ));
     }
     // Numbers and file names differ from run to run; the kind of reason is
@@ -252,11 +244,9 @@ mod tests {
             cmd: "cargo test".to_string(),
             signature: "cargo test".to_string(),
             send,
+            refused: false,
             reason: reason.to_string(),
             alone: true,
-            lock: None,
-            load: None,
-            host: None,
             wall: 1.0,
             cpu,
             status: 0,
@@ -268,7 +258,7 @@ mod tests {
         let lines =
             [line(500.0, true, "x"), line(3.0, true, "x"), line(9.0, false, "light: a"), line(400.0, false, "light: b")];
         let text = render(&lines, 120.0);
-        assert!(text.contains("2 would have been sent") && text.contains("1 of them light"), "{text}");
+        assert!(text.contains("2 belong on a server") && text.contains("1 light"), "{text}");
         assert_eq!(text.lines().filter(|line| line.starts_with('!')).count(), 1, "{text}");
         assert!(text.contains("2 (1 heavy, 0.1 CPU hours)  light\n"), "{text}");
     }

@@ -11,7 +11,7 @@ mod offload_table;
 
 pub use agent_memory_table::AgentMemory;
 use agent_memory_table::RawAgentMemory;
-pub use offload_table::{Busy, Offload, STAY_VARIABLE};
+pub use offload_table::{Offload, Reason, HERE_VARIABLE, STAY_VARIABLE};
 use offload_table::RawOffload;
 
 #[derive(Debug, Clone, PartialEq)]

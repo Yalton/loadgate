@@ -45,9 +45,9 @@ Commands:
                         Run CMD with exactly N cores of the shared agent-slice
                         limit for up to M minutes (timed runs, benchmarks)
   offload [report|replay] [--since 24h] [--json]
-                        List the check commands that would have run on a free
-                        host ([offload] table): as logged while they ran, or
-                        worked out again from runs.log
+                        List the heavy check commands that belong on a server
+                        ([offload] table): as logged while they ran or were
+                        refused, or worked out again from runs.log
   install               Print the hook settings to add to Claude Code
   install-backstop [--cpu-weight N] [--allowed-cpus LIST] [--force]
                         Write the agents.slice unit and print the session wrapper

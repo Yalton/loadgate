@@ -116,6 +116,12 @@ fn says_game(answer: Result<probe::Answer, String>) -> bool {
     !answer.is_ok_and(|answer| answer.code == Some(1))
 }
 
+/// Ask now whether a game runs; an answer that cannot be had counts as one.
+pub fn game_runs(memory: &AgentMemory) -> bool {
+    let limit = Duration::from_secs_f64(memory.game_check_seconds.max(1.0));
+    memory.game_command.as_ref().is_some_and(|command| says_game(probe::run(command, None, limit)))
+}
+
 impl GameWatch {
     pub fn start() -> GameWatch {
         let latest: Arc<Mutex<Option<(bool, Instant)>>> = Arc::default();

@@ -1,16 +1,14 @@
 //! Whether one check command could run on another host: its words, what it
-//! costs, the files it needs, and whether a host is free.
+//! costs and the files it needs.
 
 use super::costs::Costs;
-use crate::config::{Config, Offload};
+use crate::config::{Config, Offload, Reason};
 use crate::ledger;
-use crate::probe;
 use crate::seed::{Rules, Source};
 use crate::signature::{self, Exempt, Segment};
 use crate::slices::{builds::listed_as, matches, reserve::quote};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
 
 /// One check command of a working tree that is set up for offloading.
 pub struct Work<'a> {
@@ -38,11 +36,16 @@ pub fn tree_top(dir: &Path) -> Option<&Path> {
 /// Whether a command is on the user's list of check commands or the
 /// repository's. `argv` is None when its words are not known.
 pub fn is_listed(signature: &str, argv: Option<&[String]>, settings: &Offload, rules: &Rules) -> bool {
-    settings.commands.iter().chain(&rules.travel.commands).any(|listed| {
-        let (options, words): (Vec<&str>, Vec<&str>) = listed.split_whitespace().partition(|word| word.starts_with('-'));
-        listed_as(signature, &words.join(" "))
-            && argv.is_none_or(|argv| options.iter().all(|option| argv.iter().any(|word| word == option)))
-    })
+    let with_reason = settings.reasons.iter().flat_map(|reason| &reason.commands);
+    settings.commands.iter().chain(with_reason).chain(&rules.travel.commands).any(|listed| is_kind(signature, argv, listed))
+}
+
+/// Whether a command is of the kind `listed`, a signature with the options it
+/// must have.
+pub fn is_kind(signature: &str, argv: Option<&[String]>, listed: &str) -> bool {
+    let (options, words): (Vec<&str>, Vec<&str>) = listed.split_whitespace().partition(|word| word.starts_with('-'));
+    listed_as(signature, &words.join(" "))
+        && argv.is_none_or(|argv| options.iter().all(|option| argv.iter().any(|word| word == option)))
 }
 
 impl Work<'_> {
@@ -117,25 +120,37 @@ impl Work<'_> {
     /// same there; Err why it stays here. Looks at nothing but the command and
     /// its repository.
     pub fn fit(&self, context: &Context) -> Result<String, String> {
-        let settings = &context.config.offload;
+        let why = self.expected_heavy(context)?;
+        self.tied(&context.config.offload).map_or(Ok(why), Err)
+    }
+
+    /// What ties the command to the files of this machine.
+    pub fn tied(&self, settings: &Offload) -> Option<String> {
         let argv = self.remote_words(settings);
         let mut never = settings.never_words.iter().chain(&self.rules.travel.never_words);
-        if let Some((word, _)) = never.find_map(|never| argv.iter().find(|word| is_never(word, never)).map(|word| (word, never))) {
-            return Err(format!("a word on the never list: {word}"));
+        if let Some(word) = never.find_map(|never| argv.iter().find(|word| is_never(word, never))) {
+            return Some(format!("a word on the never list: {word}"));
         }
         if let Some(word) = argv.iter().find(|word| leaves_tree(word, self.dir, self.top)) {
-            return Err(format!("a path outside the working tree or tied to this machine: {word}"));
+            return Some(format!("a path outside the working tree or tied to this machine: {word}"));
         }
-        let why = self.expected_heavy(&argv, context)?;
         // The checks that run git come last: few commands get here.
         if uses_ignored(&argv, self.dir) {
-            return Err("it uses a file git ignores, which would not be copied".to_string());
+            return Some("it uses a file git ignores, which would not be copied".to_string());
         }
         match secret(self.top, &settings.secret_files) {
-            Ok(None) => Ok(why),
-            Ok(Some(file)) => Err(format!("an untracked file may hold a secret: {file}")),
-            Err(()) => Err("the untracked files could not be listed".to_string()),
+            Ok(None) => None,
+            Ok(Some(file)) => Some(format!("an untracked file may hold a secret: {file}")),
+            Err(()) => Some("the untracked files could not be listed".to_string()),
         }
+    }
+
+    /// The reason of the settings that the command has without naming it.
+    pub fn reason<'a>(&self, settings: &'a Offload) -> Option<&'a Reason> {
+        settings.reasons.iter().find(|reason| {
+            reason.commands.iter().any(|listed| is_kind(self.signature, Some(self.argv), listed))
+                || reason.words.iter().any(|listed| self.argv.iter().any(|word| is_never(word, listed)))
+        })
     }
 
     /// Why the command is expected to cost at least `min_cpu_seconds`, or
@@ -143,12 +158,12 @@ impl Work<'_> {
     /// test` holds single tests and whole suites. Words never run before are
     /// taken for heavy on the repository's own list only; the compiled-in one
     /// would send small filtered tests.
-    fn expected_heavy(&self, argv: &[String], context: &Context) -> Result<String, String> {
+    pub fn expected_heavy(&self, context: &Context) -> Result<String, String> {
         let listed = self.rules.classify(self.signature, None, context.config);
         if listed == Some((ledger::Class::Light, Source::Repository)) {
             return Err("listed as light".to_string());
         }
-        match context.costs.median(&self.root(), &quote(argv)) {
+        match context.costs.median(&self.root(), &quote(&self.remote_words(&context.config.offload))) {
             Some((median, runs)) => {
                 let text = format!("median of {runs} runs of these words is {median:.0} CPU s");
                 if median >= context.config.offload.min_cpu_seconds { Ok(text) } else { Err(format!("light: {text}")) }
@@ -216,49 +231,6 @@ pub fn secret(top: &Path, patterns: &[String]) -> Result<Option<String>, ()> {
         .map(str::to_string))
 }
 
-/// Ask the configured commands for a free host; Err says why there is none.
-pub fn free_host(settings: &Offload, dir: &Path) -> Result<String, String> {
-    let limit = Duration::from_secs_f64(settings.command_seconds);
-    if let Some(command) = &settings.extra_command {
-        if !extra_passes(command, settings.extra_cache_seconds, dir, limit) {
-            return Err("the extra check did not pass".to_string());
-        }
-    }
-    let answer = probe::run(&settings.free_command, Some(dir), limit)
-        .map_err(|reason| format!("the check for a free host failed: {reason}"))?;
-    match (answer.code, answer.stdout.split_whitespace().last()) {
-        (Some(0), Some(host)) => Ok(host.to_string()),
-        _ => Err("no host is free".to_string()),
-    }
-}
-
-/// The extra check, with its last answer kept in the state directory so
-/// that many sessions do not ask at once.
-fn extra_passes(command: &str, keep_seconds: f64, dir: &Path, limit: Duration) -> bool {
-    let file = ledger::state_dir().map(|state| state.join("offload-extra.json"));
-    let now = ledger::now();
-    let kept = file
-        .as_ref()
-        .and_then(|file| std::fs::read_to_string(file).ok())
-        .and_then(|text| serde_json::from_str::<(f64, String, bool)>(&text).ok())
-        .filter(|(t, asked, _)| asked == command && (0.0..keep_seconds).contains(&(now - t)));
-    if let Some((_, _, passed)) = kept {
-        return passed;
-    }
-    let passed = probe::run(command, Some(dir), limit).is_ok_and(|answer| answer.code == Some(0));
-    if let (Some(file), Ok(text)) = (file, serde_json::to_string(&(now, command, passed))) {
-        let _ = ledger::replace(&file, &text);
-    }
-    passed
-}
-
-/// Whether commands run in `dir` are sent, not only recorded.
-pub fn sends_from(dir: &Path, settings: &Offload) -> bool {
-    let root = signature::repository_root(dir);
-    let name = root.as_deref().and_then(Path::file_name).map(|name| name.to_string_lossy());
-    name.is_some_and(|name| settings.projects.iter().any(|pattern| matches(pattern, &name)))
-}
-
 /// One check command found in the text of a command, without running it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Judged {
@@ -319,14 +291,14 @@ fn segment_dir(cwd: &Path, segment: &Segment) -> PathBuf {
 }
 
 fn text_verdict(segment: &Segment, work: &Work, context: &Context) -> Result<String, String> {
-    if segment.exempt == Some(Exempt::LocalOverride) {
-        return Err("LOADGATE=local".to_string());
-    }
     let place = segment.place.as_ref().map_err(|reason| reason.to_string())?;
     if let Some(name) = place.exports.iter().find(|name| !is_local(name, &context.config.offload, work.rules)) {
         return Err(format!("the command changes the shell's environment first: {name}"));
     }
-    work.fit(context)
+    match work.reason(&context.config.offload) {
+        Some(reason) => Err(format!("{}: {}", reason.name, reason.text)),
+        None => work.fit(context),
+    }
 }
 
 #[cfg(test)]
@@ -352,6 +324,9 @@ mod tests {
         fn judge(&self, command: &str, cpu: &[f64]) -> Vec<Judged> {
             let mut config = Config::defaults(16);
             config.offload.marker = "pool.toml".to_string();
+            let words = |word: &str| vec![word.to_string()];
+            let display = Reason { name: "display".into(), text: "a screen".into(), until: None, waits_for_game: true, for_files: false, commands: words("shoot"), words: words("gpu") };
+            config.offload.reasons = vec![display];
             let judge = |costs: &Costs| from_text(command, &self.0, &Context { config: &config, costs });
             let mut costs = Costs::default();
             for words in judge(&costs).iter().filter_map(|judged| judged.words.as_ref()) {
@@ -376,6 +351,7 @@ mod tests {
         let repository = Repository::new("picked");
         for command in [
             "cargo test",
+            "LOADGATE=local cargo test",
             "cd sub && cargo test --test one 2>&1 | tail -5",
             "timeout 600 flock /tmp/build.lock env CARGO_TARGET_DIR=/var/tmp/t RUST_LOG=info /usr/bin/cargo test",
             "export PATH=/opt/x:$PATH && cargo test",
@@ -396,12 +372,12 @@ mod tests {
         std::fs::create_dir_all(repository.0.join("built")).unwrap();
         std::fs::write(repository.0.join("built/pytest"), "").unwrap();
         for command in [
-            "LOADGATE=local cargo test",
             "loadgate reserve --cores 4 -- cargo test",
             "cargo build",
             "cargo fmt",
             "cargo test -- --ignored",
             "cargo test gpu_blur",
+            "shoot main",
             "cargo test --manifest-path /srv/x/Cargo.toml",
             "cargo test --config=../../x.toml",
             "cd / && cargo test",
@@ -440,16 +416,6 @@ mod tests {
         std::fs::write(repository.0.join("sub/Server.PEM"), "").unwrap();
         let verdict = repository.judge("cargo test", &[300.0; 3]).remove(0).verdict;
         assert!(verdict.unwrap_err().contains("sub/Server.PEM"));
-    }
-
-    #[test]
-    fn a_free_host_needs_both_commands_to_agree() {
-        let ask = |free: &str| {
-            free_host(&Offload { free_command: free.to_string(), ..Offload::default() }, &std::env::temp_dir())
-        };
-        assert_eq!(ask("echo host: box-1"), Ok("box-1".to_string()));
-        assert!(ask("echo box-1; exit 1").is_err());
-        assert!(ask("true").is_err(), "no name");
     }
 
     #[test]
