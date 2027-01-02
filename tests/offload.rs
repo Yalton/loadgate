@@ -1,9 +1,9 @@
 //! End-to-end checks of offloading: a real shell, stand-ins in its PATH, a
-//! script that plays cargo and one that plays the pool.
+//! script that plays cargo, and a file that plays a game.
 #![cfg(target_os = "linux")]
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_loadgate");
@@ -12,10 +12,28 @@ const BINARY: &str = env!("CARGO_BIN_EXE_loadgate");
 /// dropped.
 struct Pool(PathBuf);
 
-const GOOD_POOL: &str = "HOST_NAME=$1; export HOST_NAME; shift; exec \"$@\" 2>&1";
+const REASONS: &str = r#"
+[[offload.reasons]]
+name = "display"
+text = "it needs a screen"
+waits_for_game = true
+words = ["gpu"]
+commands = ["shoot"]
+
+[[offload.reasons]]
+name = "missing"
+text = "the servers lack a program or file"
+until = "2999-01-31"
+for_files = true
+
+[[offload.reasons]]
+name = "past"
+text = "over"
+until = "2020-01-31"
+"#;
 
 impl Pool {
-    fn new(name: &str, settings: &str, pool: &str) -> Pool {
+    fn new(name: &str, settings: &str) -> Pool {
         let state = std::env::temp_dir().join(format!("loadgate-pool-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&state);
         for dir in ["config/loadgate", "bin", "app/sub", "app/tools", "app/.venv/bin"] {
@@ -23,8 +41,8 @@ impl Pool {
         }
         let state = state.canonicalize().unwrap();
         let config = format!(
-            "[offload]\nmin_cpu_seconds = 0\nstand_ins = [\"cargo\", \"flock\"]\nmarker = \"pool.toml\"\nfree_command = \"echo box-1\"\n\
-             projects = [\"app\"]\ncommand = \"{0}/bin/pool {{host}}\"\nfailure_prefix = \"pool:\"\nskip_locks = [\"{0}/build.lock\"]\n{settings}\n",
+            "[offload]\nmin_cpu_seconds = 0\nstand_ins = [\"cargo\", \"flock\", \"shoot\"]\nmarker = \"pool.toml\"\ncommand = \"pool run --\"\n{settings}\n\
+             [builds]\nmemory_max_gb = 1000\nsignatures = [\"none\"]\n[agent_slices]\npatterns = [\"none-*.slice\"]\n[agent_memory]\nmax_gb = 1000\njob_start_gb = 0.1\ngame_check_seconds = 0.1\ngame_command = \"test -e {}/game\"\n{REASONS}",
             state.display()
         );
         std::fs::write(state.join("config/loadgate/config.toml"), config).unwrap();
@@ -34,17 +52,13 @@ impl Pool {
             "heavy = [\"cargo test\", \"pytest\"]\n[offload]\nprefix = \"./prepare\"\nprogram_directories = [\".venv/bin\"]\n",
         )
         .unwrap();
-        let tell = "echo \"${0##*/} $* in ${PWD##*/} on ${HOST_NAME:-here} mode=$MODE jobs=$CARGO_BUILD_JOBS\"";
+        let tell = "echo \"${0##*/} $* in ${PWD##*/} mode=$MODE\"";
         let cargo = format!("{tell}; sleep \"${{SLEEP:-0}}\"; exit 7");
         for (file, text) in [
             ("bin/cargo", cargo.as_str()),
-            ("bin/pytest", cargo.as_str()),
+            ("bin/shoot", cargo.as_str()),
             ("app/.venv/bin/pytest", cargo.as_str()),
             ("app/tools/all", "cargo test --all"),
-            ("app/prepare", "exec env -u CARGO_BUILD_JOBS \"$@\""),
-            // For shells that have no `time` of their own.
-            ("bin/time", "shift; exec \"$@\""),
-            ("bin/pool", pool),
         ] {
             std::fs::write(state.join(file), format!("#!/bin/sh\n{text}\n")).unwrap();
             std::fs::set_permissions(state.join(file), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -53,8 +67,8 @@ impl Pool {
         Pool(state)
     }
 
-    fn sending(name: &str, pool: &str) -> Pool {
-        Pool::new(name, "mode = \"send\"\nonly_when_busy = false", pool)
+    fn refusing(name: &str) -> Pool {
+        Pool::new(name, "mode = \"refuse\"")
     }
 
     fn loadgate(&self, args: &[&str]) -> Command {
@@ -72,6 +86,8 @@ impl Pool {
             .env("SHELL", "/bin/sh")
             .env_remove("LOADGATE_CONFIG")
             .env_remove("LOADGATE_OFFLOAD")
+            .env_remove("LOADGATE_HERE")
+            .env_remove("GIT_EXEC_PATH")
             .env_remove("LOADGATE_METER")
             .env_remove("LOADGATE")
             .env_remove("CARGO_BUILD_JOBS")
@@ -85,9 +101,10 @@ impl Pool {
         // Ended after a while, so that a lock that is never given up fails
         // the test and does not hold it.
         let command = format!("{{ {command}\n}} 2>&1");
-        let Output { status, stdout, .. } =
+        let Output { status, stdout, stderr } =
             self.command("timeout", &["20", BINARY, "metered", &command]).output().unwrap();
-        (status.code(), String::from_utf8_lossy(&stdout).into_owned())
+        // What loadgate says before the command begins comes first.
+        (status.code(), format!("{}{}", String::from_utf8_lossy(&stderr), String::from_utf8_lossy(&stdout)))
     }
 
     fn lines(&self, file: &str) -> Vec<serde_json::Value> {
@@ -99,13 +116,17 @@ impl Pool {
         self.lines("offload.log").pop().expect("nothing was logged")
     }
 
-    /// As the watcher would leave it.
-    fn load(&self, busy: bool) {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
-        let load = format!(
-            "{{\"at\":{now},\"used\":9.0,\"held_back\":4.0,\"average\":4.0,\"limit\":12.0,\"free_gb\":40.0,\"reserved\":false,\"busy\":{busy}}}"
-        );
-        std::fs::write(self.0.join("load.json"), load).unwrap();
+    fn refused(&self, command: &str) -> String {
+        let (code, output) = self.run(command);
+        assert!(code == Some(75) && !output.contains(" in app"), "{command}: {code:?} {output}");
+        assert_eq!(self.last()["refused"], true);
+        output
+    }
+
+    fn runs(&self, command: &str) -> String {
+        let (code, output) = self.run(command);
+        assert!(code == Some(7) && output.contains(" in app mode="), "{command}: {code:?} {output}");
+        output
     }
 }
 
@@ -117,110 +138,93 @@ impl Drop for Pool {
 
 #[test]
 fn record_mode_logs_the_decision_and_changes_nothing() {
-    let pool = Pool::new("record", "mode = \"record\"", GOOD_POOL);
-    pool.load(true);
-    // Reached by a script, by name.
-    let (code, output) = pool.run("SLEEP=1.5 tools/all");
-    assert_eq!((code, output.as_str()), (Some(7), "cargo test --all in app on here mode= jobs=\n"));
+    let pool = Pool::new("record", "mode = \"record\"");
+    let (code, output) = pool.run("SLEEP=0.3 tools/all");
+    assert_eq!((code, output.as_str()), (Some(7), "cargo test --all in app mode=\n"));
     let line = pool.last();
-    assert_eq!((&line["send"], &line["host"], &line["status"]), (&true.into(), &"box-1".into(), &7.into()), "{line}");
-    assert_eq!((&line["cmd"], &line["load"]["used"]), (&"cargo test --all".into(), &9.0.into()));
-
-    pool.load(false);
-    pool.run("SLEEP=0.3 cargo test");
-    assert_eq!(pool.last()["reason"], "this machine is not busy");
-    std::fs::remove_file(pool.0.join("load.json")).unwrap();
-    pool.run("SLEEP=0.3 cargo test");
-    assert_eq!(pool.last()["reason"], "this machine is not busy", "nobody knows how busy it is");
-
+    assert_eq!((&line["send"], &line["refused"], &line["status"]), (&true.into(), &false.into(), &7.into()), "{line}");
     // The watched command teaches the ledger as before.
+    pool.run("cargo test");
     assert_eq!(pool.lines("runs.log").last().unwrap()["target"], "cargo test");
     let report = pool.loadgate(&["offload"]).output().unwrap();
-    assert!(String::from_utf8_lossy(&report.stdout).contains("1 would have been sent"));
+    assert!(String::from_utf8_lossy(&report.stdout).contains("2 belong on a server"));
 }
 
 #[test]
-fn what_ties_a_check_to_this_machine_is_seen_when_it_starts() {
-    let pool = Pool::new("ties", "mode = \"record\"\nonly_when_busy = false", GOOD_POOL);
-    for (command, reason) in [
-        ("LOADGATE=local cargo test", "LOADGATE=local"),
-        ("yes | head -1 | cargo test", "it reads input from here"),
-        ("cargo test 2>/dev/null", "its two outputs go to different places"),
-        ("export KEEP=/srv/data; cargo test", "a variable with a path outside the working tree: KEEP"),
-        ("API_TOKEN=x cargo test", "a variable that may hold a secret: API_TOKEN"),
-        ("time -p cargo test", "its command times something"),
-        ("flock other.lock cargo test", "it takes a lock that must be kept"),
-        ("flock ../build.lock tools/all", "it runs under a lock"),
-        ("exec 9>../build.lock; flock 9; cargo test", "it runs under a lock"),
-        ("X='a b'; cargo test --test $X /srv", "a path outside the working tree"),
-    ] {
-        let (_, output) = pool.run(&format!("export SLEEP=0.3; {command}"));
-        let line = pool.last();
-        assert!(line["reason"].as_str().unwrap().starts_with(reason), "{command}: {line} {output}");
-        assert_eq!(line["send"], false);
+fn a_heavy_check_is_refused_with_the_command_for_a_server() {
+    let pool = Pool::refusing("refuse");
+    let output = pool.refused("cargo test 'x y'");
+    assert!(output.contains("Run it there: pool run -- ./prepare cargo test 'x y'\n"), "{output}");
+    assert!(output.contains("LOADGATE_HERE=display (it needs a screen)") && output.contains("until 2999-01-31"), "{output}");
+    assert!(!output.contains("LOADGATE_HERE=past"), "{output}");
+    // What did not run teaches the ledger nothing.
+    assert!(pool.lines("runs.log").iter().all(|line| line["target"].is_null()));
+
+    // Started by a script, in another directory, with a variable.
+    let output = pool.refused("cd sub && MODE='a b' ../tools/all");
+    assert!(output.contains("/app/sub && pool run -- ../prepare env 'MODE=a b' cargo test --all\n"), "{output}");
+    for command in ["LOADGATE=local cargo test", "flock ../build.lock cargo test", ".venv/bin/pytest -q", "LOADGATE_HERE=past cargo test", "LOADGATE_HERE=whim cargo test"] {
+        pool.refused(command);
     }
-    assert_eq!(pool.lines("offload.log").len(), 10, "each is looked at once");
+    assert!(pool.refused("LOADGATE_HERE=whim cargo test").contains("LOADGATE_HERE=whim is not a reason"));
 }
 
 #[test]
-fn a_check_under_a_lock_that_may_be_skipped_is_picked_once() {
-    let pool = Pool::sending("lock", GOOD_POOL);
-    let held = "exec 8>../build.lock; flock -n 8; flock ../build.lock cargo test 8>&-";
-    let (code, output) = pool.run(held);
-    assert_eq!(code, Some(7), "{output}");
-    assert!(output.contains("cargo test in app on box-1"), "{output}");
-    let lines = pool.lines("offload.log");
-    assert_eq!(lines.len(), 1);
-    assert!(lines[0]["lock"].as_str().unwrap().ends_with("/build.lock"), "{}", lines[0]);
-
-    // When the pool fails, the lock is taken as if nothing had happened.
-    let pool = Pool::sending("lock-back", "echo 'pool: no room' >&2; exit 75");
-    let (code, output) = pool.run("flock -n ../build.lock cargo test");
-    assert!(code == Some(7) && output.contains("on here"), "{output}");
-    let (code, _) = pool.run("exec 8>../build.lock; flock -n 8; flock -n -E 5 ../build.lock cargo test 8>&-");
-    assert_eq!(code, Some(5));
+fn a_reason_of_the_settings_lets_it_run_here_and_is_logged() {
+    let pool = Pool::refusing("reasons");
+    for (command, reason) in [
+        ("LOADGATE_HERE=missing tools/all", "named missing: the servers lack"),
+        ("cargo test gpu_blur", "found display: it needs a screen"),
+        ("cargo test --config /srv/x.toml", "a path outside the working tree"),
+        ("KEEP=/srv/data cargo test", "a variable with a path outside the working tree: KEEP"),
+        ("GIT_EXEC_PATH=/x cargo test", "started by a git hook"),
+    ] {
+        pool.runs(command);
+        assert!(pool.last()["reason"].as_str().unwrap().starts_with(reason), "{command}: {}", pool.last());
+    }
+    assert!(pool.run("cargo build").1.contains("cargo build"), "not a check");
 }
 
 #[test]
-fn send_mode_runs_a_picked_part_on_the_host() {
-    let pool = Pool::sending("send", GOOD_POOL);
-    let (_, output) = pool.run("cd sub && MODE='a b' CARGO_BUILD_JOBS=2 cargo test 'x y' 2>&1 | sed 's/^/> /'; echo after");
-    let lines: Vec<&str> = output.lines().collect();
-    // The pipe stays here, the part's own variable goes along, the one that
-    // only concerns this machine does not.
-    assert_eq!(lines[1..], ["> cargo test x y in sub on box-1 mode=a b jobs=", "after"], "{output}");
-    assert!(lines[0].contains("running on box-1") && lines[0].contains("LOADGATE=local"), "{output}");
-    assert_eq!((&pool.last()["send"], &pool.last()["host"]), (&true.into(), &"box-1".into()));
-    // What it cost here says nothing about the command.
-    assert!(pool.lines("runs.log")[0]["target"].is_null());
-
-    // A program called by its path is found under its name there.
-    let (code, output) = pool.run("../app/.venv/bin/pytest -q");
-    assert!(code == Some(7) && output.contains("pytest -q in app on box-1"), "{output}");
-
-    let (code, output) = pool.run("LOADGATE=local cargo test");
-    assert!(code == Some(7) && output.contains("on here"), "{output}");
-    assert_eq!(pool.lines("runs.log").last().unwrap()["target"], "cargo test");
+fn a_project_without_the_pool_file_is_refused_from_the_day_on() {
+    for (day, refused) in [("2999-01-31", false), ("2020-01-31", true)] {
+        let pool = Pool::new(&format!("marker-{day}"), &format!("mode = \"refuse\"\nmarker_needed_from = \"{day}\""));
+        std::fs::remove_file(pool.0.join("app/pool.toml")).unwrap();
+        let output = if refused { pool.refused("cargo test") } else { pool.runs("cargo test") };
+        assert!(output.contains("this project has no pool.toml"), "{output}");
+    }
 }
 
 #[test]
-fn it_falls_back_once_and_only_when_the_pool_itself_failed() {
-    let pool = Pool::sending("fallback", "echo asked >> \"$0.log\"; echo 'pool: no room' >&2; exit 75");
-    let (code, output) = pool.run("CARGO_BUILD_JOBS=2 cargo test");
-    assert_eq!(code, Some(7));
-    assert!(output.contains("running it here") && output.ends_with("cargo test in app on here mode= jobs=2\n"), "{output}");
-    assert_eq!(std::fs::read_to_string(pool.0.join("bin/pool.log")).unwrap(), "asked\n");
-    assert_eq!(pool.last()["send"], false);
+fn what_needs_the_screen_starts_when_the_game_has_ended() {
+    let pool = Pool::refusing("game");
+    let game = pool.0.join("game");
+    for command in ["cargo test gpu_blur", "shoot main", "LOADGATE_HERE=display tools/all"] {
+        std::fs::write(&game, "").unwrap();
+        let (output, ended) = std::thread::scope(|scope| {
+            let job = scope.spawn(|| pool.runs(command));
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            let waiting = !job.is_finished();
+            std::fs::remove_file(&game).unwrap();
+            (job.join().unwrap(), waiting)
+        });
+        assert!(ended, "{command} did not wait: {output}");
+        let at = |text: &str| output.find(text).unwrap_or_else(|| panic!("{command}: {output}"));
+        assert!(at("waiting for the game") < at("the game has ended") && at("the game has ended") < at(" in app"), "{output}");
+    }
 
-    // The same status from the command, without the pool's line, is its own.
-    let pool = Pool::sending("own-status", "echo ran; exit 75");
-    let (code, output) = pool.run("cargo test");
-    assert!(code == Some(75) && output.ends_with("ran\n"), "{output}");
+    let pool = Pool::new("long-game", "mode = \"refuse\"\ngame_wait_seconds = 0.5");
+    std::fs::write(pool.0.join("game"), "").unwrap();
+    assert!(pool.refused("shoot main").contains("a game still runs"));
+    // A whole command that names the reason does not begin at all.
+    let (code, output) = pool.run("echo begun; LOADGATE_HERE=display ./own-viewer");
+    assert!(code == Some(75) && !output.contains("begun"), "{output}");
+    pool.runs("LOADGATE_HERE=missing cargo test");
 }
 
 #[test]
 fn the_real_program_runs_whatever_is_wrong_with_loadgate() {
-    let pool = Pool::sending("broken", GOOD_POOL);
+    let pool = Pool::refusing("broken");
     pool.run("true");
     let link = pool.0.join("stand-ins/cargo");
     let cargo = |setup: &dyn Fn(&mut Command)| {
@@ -236,7 +240,7 @@ fn the_real_program_runs_whatever_is_wrong_with_loadgate() {
             .stdin(Stdio::null());
         setup(&mut command);
         let output = command.output().unwrap();
-        (output.status.code(), String::from_utf8_lossy(&output.stdout).contains("cargo test in app on here"))
+        (output.status.code(), String::from_utf8_lossy(&output.stdout).contains("cargo test in app"))
     };
     assert!(link.is_symlink());
     assert_eq!(cargo(&|_| {}), (Some(7), true), "outside an agent's command");
@@ -247,24 +251,4 @@ fn the_real_program_runs_whatever_is_wrong_with_loadgate() {
     std::fs::remove_file(&link).unwrap();
     std::os::unix::fs::symlink("/nowhere/loadgate", &link).unwrap();
     assert_eq!(cargo(&|_| {}), (Some(7), true), "loadgate is gone");
-}
-
-/// Killed outright, the sender leaves no run behind on the host.
-#[test]
-fn the_run_ends_when_the_sender_is_killed() {
-    let pool = Pool::sending("killed", "trap 'echo stopped > \"$0.end\"; exit 1' TERM; echo started; sleep 20 & wait");
-    let output = std::fs::File::create(pool.0.join("output")).unwrap();
-    // Its own process stands in for the meter: nothing was set since.
-    let mut sender = pool
-        .command("sh", &["-c", &format!("LOADGATE_METER=$$ exec {BINARY} offload run -- cargo test")])
-        .stdout(output.try_clone().unwrap())
-        .stderr(output)
-        .spawn()
-        .unwrap();
-    let wait_for = |done: &dyn Fn() -> bool| (0..100).any(|_| done() || { std::thread::sleep(std::time::Duration::from_millis(50)); false });
-    let started = || std::fs::read_to_string(pool.0.join("output")).is_ok_and(|text| text.contains("started"));
-    assert!(wait_for(&started), "{:?} {:?}", std::fs::read_to_string(pool.0.join("output")), pool.lines("offload.log"));
-    sender.kill().unwrap();
-    sender.wait().unwrap();
-    assert!(wait_for(&|| Path::new(&pool.0.join("bin/pool.end")).exists()), "the run was left behind");
 }

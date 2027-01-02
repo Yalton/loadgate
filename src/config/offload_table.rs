@@ -3,29 +3,34 @@
 use super::words;
 use serde::Deserialize;
 
-/// Set for the processes under a command that loadgate runs. `off`: nothing
-/// under it is looked at. Anything else is why a check under it stays here.
+/// Set to `off` for the processes under a command that was looked at: what
+/// they start is not looked at again.
 pub const STAY_VARIABLE: &str = "LOADGATE_OFFLOAD";
 
-/// `[offload]`: which check commands a free host could run instead of this
-/// machine. See docs/design.md section "Offload".
+/// Names the reason (`offload.reasons`) why a heavy command has to run here.
+pub const HERE_VARIABLE: &str = "LOADGATE_HERE";
+
+/// `[offload]`: heavy check commands belong on another host. See
+/// docs/design.md section "Offload".
 #[derive(Debug, Clone, PartialEq)]
 pub struct Offload {
     /// Off unless the file says `mode = "record"`: write down what would be
-    /// sent, and run everything here as before.
+    /// refused, and run everything here as before.
     pub record: bool,
-    /// `mode = "send"`: also send the commands of `projects`.
-    pub send: bool,
-    /// Repositories whose commands are sent, by the name of their main
-    /// directory; `*` matches any run of characters.
-    pub projects: Vec<String>,
-    /// Runs the words after it on another host, with a copy of the working
-    /// tree: a program and its arguments. `{host}` becomes the free host.
+    /// `mode = "refuse"`: refuse a heavy command here and name the one that
+    /// runs it on another host.
+    pub refuse: bool,
+    /// What an agent is told to put in front of the command; the top-level
+    /// `offload_command` when empty.
     pub command: String,
-    /// Exit statuses that, together with a line of error output starting
-    /// with `failure_prefix`, mean the pool failed and not the command.
-    pub failure_codes: Vec<i32>,
-    pub failure_prefix: String,
+    /// Why a heavy command may run here all the same.
+    pub reasons: Vec<Reason>,
+    /// Until the day before this date a repository without `marker` may run
+    /// its heavy commands here. None: always.
+    pub marker_needed_from: Option<String>,
+    /// How long a command that has to wait for a game to end does so before
+    /// it is refused.
+    pub game_wait_seconds: f64,
     /// A repository is set up for offloading when it has this file.
     pub marker: String,
     /// Check commands, as signatures. A word starting with `-` must be
@@ -46,56 +51,41 @@ pub struct Offload {
     pub program_directories: Vec<String>,
     /// CPU seconds a command must be expected to take.
     pub min_cpu_seconds: f64,
-    /// Exits 0 and prints the host as its last word when one is free. Runs
-    /// in the command's directory.
-    pub free_command: String,
-    /// Must exit 0 as well, when given.
-    pub extra_command: Option<String>,
-    /// How long an answer of `extra_command` is used again.
-    pub extra_cache_seconds: f64,
-    /// Longest either command may take.
-    pub command_seconds: f64,
     /// Programs that are looked at wherever an agent's command starts them
     /// by name, scripts included: links with these names to loadgate go in
     /// front of the command's PATH. Empty: none.
     pub stand_ins: Vec<String>,
-    /// Lock files that `flock` need not take for a command that is sent,
-    /// because they only keep work on this machine apart; `*` matches any
-    /// run of characters. Every other lock keeps its command here.
-    pub skip_locks: Vec<String>,
-    /// Words that mean a command is being timed; its checks stay here.
-    pub timing_words: Vec<String>,
-    /// When this machine counts as busy.
-    pub busy: Busy,
 }
 
-/// A check is sent only while this machine is busy: threads of the agent
-/// slices are held back by the shared core limit, or memory is short.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Busy {
-    /// False: send whether busy or not.
-    pub required: bool,
-    /// Busy from this many threads held back, and until fewer than
-    /// `calm_threads` have been for `calm_seconds`.
-    pub threads: f64,
-    pub calm_threads: f64,
-    pub calm_seconds: f64,
-    /// The threads are averaged over about this time.
-    pub average_seconds: f64,
-    /// Busy as well while less memory than this is free.
-    pub free_gb: f64,
+/// One entry of `[[offload.reasons]]`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reason {
+    /// What an agent writes: `LOADGATE_HERE=name`.
+    pub name: String,
+    /// The reason in words: "it needs the graphics card or a display".
+    pub text: String,
+    /// The last day it holds, as 2027-01-31. None: no end.
+    pub until: Option<String>,
+    /// A command with this reason does not start while a game runs.
+    #[serde(default)]
+    pub waits_for_game: bool,
+    /// It also stands for what loadgate finds itself: a path outside the
+    /// working tree, a file git ignores, an option that writes files here.
+    #[serde(default)]
+    pub for_files: bool,
+    /// Commands that have this reason without naming it, as signatures, and
+    /// words that give it to a check command (as in `never_words`).
+    #[serde(default)]
+    pub commands: Vec<String>,
+    #[serde(default)]
+    pub words: Vec<String>,
 }
 
-impl Default for Busy {
-    fn default() -> Busy {
-        Busy {
-            required: true,
-            threads: 2.0,
-            calm_threads: 1.0,
-            calm_seconds: 60.0,
-            average_seconds: 15.0,
-            free_gb: 16.0,
-        }
+impl Reason {
+    /// Whether it holds on `day` (2027-01-31).
+    pub fn holds(&self, day: &str) -> bool {
+        self.until.as_deref().is_none_or(|until| day <= until)
     }
 }
 
@@ -141,12 +131,6 @@ const OFFLOAD_NEVER_WORDS: &[&str] = &[
     "--out",
     "--pdb",
     "--watch",
-    "gpu",
-    "cuda",
-    "bench",
-    "benches",
-    "benchmark",
-    "benchmarks",
 ];
 
 const OFFLOAD_SECRET_FILES: &[&str] = &[
@@ -157,19 +141,17 @@ const OFFLOAD_SECRET_FILES: &[&str] = &[
 const OFFLOAD_LOCAL_VARIABLES: &[&str] =
     &["PATH", "CARGO_TARGET_DIR", "CARGO_BUILD_JOBS", "CARGO_INCREMENTAL", "RUST_TEST_THREADS", "MAKEFLAGS"];
 
-const OFFLOAD_TIMING_WORDS: &[&str] = &["time", "hyperfine", "perf", "SECONDS", "EPOCHREALTIME", "EPOCHSECONDS"];
-
 const OFFLOAD_PROGRAM_DIRECTORIES: &[&str] = &["/bin", "/usr/bin", "/usr/local/bin", "~/.cargo/bin"];
 
 impl Default for Offload {
     fn default() -> Offload {
         Offload {
             record: false,
-            send: false,
-            projects: Vec::new(),
+            refuse: false,
             command: String::new(),
-            failure_codes: vec![69, 70, 75],
-            failure_prefix: String::new(),
+            reasons: Vec::new(),
+            marker_needed_from: None,
+            game_wait_seconds: 600.0,
             marker: String::new(),
             commands: words(OFFLOAD_COMMANDS),
             never_words: words(OFFLOAD_NEVER_WORDS),
@@ -177,14 +159,7 @@ impl Default for Offload {
             local_variables: words(OFFLOAD_LOCAL_VARIABLES),
             program_directories: words(OFFLOAD_PROGRAM_DIRECTORIES),
             min_cpu_seconds: 120.0,
-            free_command: String::new(),
-            extra_command: None,
-            extra_cache_seconds: 10.0,
-            command_seconds: 10.0,
             stand_ins: Vec::new(),
-            skip_locks: Vec::new(),
-            timing_words: words(OFFLOAD_TIMING_WORDS),
-            busy: Busy::default(),
         }
     }
 }
@@ -193,10 +168,10 @@ impl Default for Offload {
 #[serde(deny_unknown_fields)]
 pub struct RawOffload {
     mode: Option<String>,
-    projects: Option<Vec<String>>,
     command: Option<String>,
-    failure_codes: Option<Vec<i32>>,
-    failure_prefix: Option<String>,
+    reasons: Option<Vec<Reason>>,
+    marker_needed_from: Option<String>,
+    game_wait_seconds: Option<f64>,
     marker: Option<String>,
     commands: Option<Vec<String>>,
     never_words: Option<Vec<String>>,
@@ -204,40 +179,31 @@ pub struct RawOffload {
     local_variables: Option<Vec<String>>,
     program_directories: Option<Vec<String>>,
     min_cpu_seconds: Option<f64>,
-    free_command: Option<String>,
-    extra_command: Option<String>,
-    extra_cache_seconds: Option<f64>,
-    command_seconds: Option<f64>,
     stand_ins: Option<Vec<String>>,
-    skip_locks: Option<Vec<String>>,
-    timing_words: Option<Vec<String>>,
-    only_when_busy: Option<bool>,
-    busy_threads: Option<f64>,
-    calm_threads: Option<f64>,
-    calm_seconds: Option<f64>,
-    average_seconds: Option<f64>,
-    busy_free_gb: Option<f64>,
 }
 
 impl RawOffload {
     pub fn resolve(self) -> Result<Offload, String> {
         let defaults = Offload::default();
-        let (record, send) = match self.mode.as_deref() {
+        let (record, refuse) = match self.mode.as_deref() {
             None | Some("off") => (false, false),
             Some("record") => (true, false),
-            Some("send") => (true, true),
+            Some("refuse") => (true, true),
             Some(other) => {
-                return Err(format!("offload.mode must be \"off\", \"record\" or \"send\", not \"{other}\""))
+                return Err(format!("offload.mode must be \"off\", \"record\" or \"refuse\", not \"{other}\""))
             }
         };
-        let command = self.command.unwrap_or_default();
-        if send && command.trim().is_empty() {
-            return Err("offload.mode \"send\" needs offload.command".to_string());
-        }
         let marker = self.marker.unwrap_or_default();
-        let free_command = self.free_command.unwrap_or_default();
-        if record && (marker.trim().is_empty() || free_command.trim().is_empty()) {
-            return Err("offload.mode needs offload.marker and offload.free_command".to_string());
+        if record && marker.trim().is_empty() {
+            return Err("offload.mode needs offload.marker".to_string());
+        }
+        let reasons = self.reasons.unwrap_or_default();
+        if let Some(reason) = reasons.iter().find(|reason| !is_reason_name(&reason.name)) {
+            return Err(format!("a name in offload.reasons is letters, digits, - and _, not \"{}\"", reason.name));
+        }
+        let dates = reasons.iter().filter_map(|reason| reason.until.as_ref()).chain(&self.marker_needed_from);
+        if let Some(date) = dates.into_iter().find(|date| !is_date(date)) {
+            return Err(format!("a date in [offload] is written as 2027-01-31, not \"{date}\""));
         }
         let within = |name: &str, value: Option<f64>, default: f64, least: f64, most: f64| {
             let value = value.unwrap_or(default);
@@ -247,28 +213,17 @@ impl RawOffload {
                 Err(format!("offload.{name} must be {least} to {most}, not {value}"))
             }
         };
-        let busy = Busy {
-            required: self.only_when_busy.unwrap_or(defaults.busy.required),
-            threads: within("busy_threads", self.busy_threads, defaults.busy.threads, 0.0, 10000.0)?,
-            calm_threads: within("calm_threads", self.calm_threads, defaults.busy.calm_threads, 0.0, 10000.0)?,
-            calm_seconds: within("calm_seconds", self.calm_seconds, defaults.busy.calm_seconds, 0.0, 86400.0)?,
-            average_seconds: within("average_seconds", self.average_seconds, defaults.busy.average_seconds, 0.0, 3600.0)?,
-            free_gb: within("busy_free_gb", self.busy_free_gb, defaults.busy.free_gb, 0.0, 100000.0)?,
-        };
-        if busy.calm_threads > busy.threads {
-            return Err("offload.calm_threads must not be above offload.busy_threads".to_string());
-        }
         let stand_ins = self.stand_ins.unwrap_or_default();
         if let Some(name) = stand_ins.iter().find(|name| !is_stand_in_name(name)) {
             return Err(format!("offload.stand_ins holds program names, not \"{name}\""));
         }
         Ok(Offload {
             record,
-            send,
-            projects: self.projects.unwrap_or_default(),
-            command,
-            failure_codes: self.failure_codes.unwrap_or(defaults.failure_codes),
-            failure_prefix: self.failure_prefix.unwrap_or_default(),
+            refuse,
+            command: self.command.unwrap_or_default(),
+            reasons,
+            marker_needed_from: self.marker_needed_from,
+            game_wait_seconds: within("game_wait_seconds", self.game_wait_seconds, defaults.game_wait_seconds, 0.0, 86400.0)?,
             marker,
             commands: self.commands.unwrap_or(defaults.commands),
             never_words: self.never_words.unwrap_or(defaults.never_words),
@@ -276,22 +231,18 @@ impl RawOffload {
             local_variables: self.local_variables.unwrap_or(defaults.local_variables),
             program_directories: self.program_directories.unwrap_or(defaults.program_directories),
             min_cpu_seconds: within("min_cpu_seconds", self.min_cpu_seconds, defaults.min_cpu_seconds, 0.0, 86400.0)?,
-            free_command,
-            extra_command: self.extra_command.filter(|command| !command.trim().is_empty()),
-            extra_cache_seconds: within(
-                "extra_cache_seconds",
-                self.extra_cache_seconds,
-                defaults.extra_cache_seconds,
-                0.0,
-                3600.0,
-            )?,
-            command_seconds: within("command_seconds", self.command_seconds, defaults.command_seconds, 0.1, 60.0)?,
             stand_ins,
-            skip_locks: self.skip_locks.unwrap_or_default(),
-            timing_words: self.timing_words.unwrap_or(defaults.timing_words),
-            busy,
         })
     }
+}
+
+fn is_reason_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+}
+
+/// 2027-01-31: days in this form compare as text.
+fn is_date(text: &str) -> bool {
+    text.len() == 10 && text.bytes().enumerate().all(|(at, byte)| if at == 4 || at == 7 { byte == b'-' } else { byte.is_ascii_digit() })
 }
 
 /// A plain file name that is not one of loadgate's own.
@@ -307,19 +258,29 @@ mod tests {
     use crate::config::Config;
 
     #[test]
-    fn config_offload_is_off_until_it_says_record_with_its_commands() {
+    fn config_offload_is_off_until_it_says_record_or_refuse() {
         let offload = |text: &str| Config::from_toml(text, 16).map(|config| config.offload);
         assert!(!offload("").unwrap().record);
         assert!(!offload("[offload]\nmarker = \"pool.toml\"\n").unwrap().record);
-        assert!(offload("[offload]\nmode = \"record\"\n").is_err());
-        assert!(offload("[offload]\nmode = \"send\"\nmarker = \"a\"\nfree_command = \"b\"\n").is_err(), "no command");
-        let on = offload("[offload]\nmode = \"record\"\nmarker = \"a\"\nfree_command = \"b\"\n").unwrap();
-        assert!(on.record && on.commands.iter().any(|command| command == "cargo test"));
-        assert!(offload("[offload]\ncommand_seconds = 0\n").is_err());
+        assert!(offload("[offload]\nmode = \"record\"\n").is_err(), "no marker");
+        let on = offload("[offload]\nmode = \"record\"\nmarker = \"a\"\n").unwrap();
+        assert!(on.record && !on.refuse && on.commands.iter().any(|command| command == "cargo test"));
+        assert!(offload("[offload]\nmode = \"refuse\"\nmarker = \"a\"\n").unwrap().refuse);
         assert!(offload("[offload]\nunknown = 1\n").is_err());
         assert!(offload("[offload]\nstand_ins = [\"../cargo\"]\n").is_err());
-        assert!(offload("[offload]\nbusy_threads = 1\ncalm_threads = 2\n").is_err());
-        let table = offload("[offload]\nstand_ins = [\"cargo\"]\nonly_when_busy = false\n").unwrap();
-        assert!(table.stand_ins == ["cargo"] && !table.busy.required);
+        assert!(offload("[offload]\nmarker_needed_from = \"31.1.2027\"\n").is_err());
+    }
+
+    #[test]
+    fn config_offload_reasons_hold_until_their_last_day() {
+        let reason = |rest: &str| {
+            let text = format!("[[offload.reasons]]\nname = \"display\"\ntext = \"a screen\"\n{rest}\n");
+            Config::from_toml(&text, 16).map(|mut config| config.offload.reasons.remove(0))
+        };
+        assert!(reason("").unwrap().holds("2999-01-01"));
+        let dated = reason("until = \"2027-01-31\"").unwrap();
+        assert!(dated.holds("2027-01-31") && !dated.holds("2027-02-01"));
+        assert!(reason("until = \"soon\"").is_err());
+        assert!(reason("end = 1").is_err());
     }
 }

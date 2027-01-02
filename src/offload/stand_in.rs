@@ -57,60 +57,6 @@ fn is_loadgate(file: &Path) -> bool {
     })
 }
 
-/// `flock [OPTIONS] LOCK COMMAND...`: the lock and the command. None for the
-/// other forms (`flock 9`, `flock LOCK -c TEXT`) and for options not known
-/// here.
-pub fn under_flock(args: &[String]) -> Option<(&str, &[String])> {
-    let mut rest = args;
-    while let Some(option) = rest.first().filter(|word| word.starts_with('-')) {
-        let taken = match option.as_str() {
-            "-w" | "--wait" | "--timeout" | "-E" | "--conflict-exit-code" => 2,
-            "-s" | "--shared" | "-x" | "-e" | "--exclusive" | "-n" | "--nb" | "--nonblock" | "-o" | "--close" | "-F"
-            | "--no-fork" | "--verbose" => 1,
-            other if other.starts_with("--wait=") || other.starts_with("--timeout=") => 1,
-            _ => return None,
-        };
-        rest = rest.get(taken..)?;
-    }
-    match rest {
-        [lock, command @ ..] if command.first().is_some_and(|word| !word.starts_with('-')) => Some((lock, command)),
-        _ => None,
-    }
-}
-
-/// The locks this process was started with, as `flock` leaves them to the
-/// command under it.
-pub fn held_lock() -> Option<PathBuf> {
-    let entries = std::fs::read_dir("/proc/self/fdinfo").ok()?;
-    entries.flatten().find_map(|entry| {
-        let text = std::fs::read_to_string(entry.path()).ok()?;
-        let held = text.lines().any(|line| line.starts_with("lock:") && line.contains("FLOCK"));
-        held.then(|| std::fs::read_link(Path::new("/proc/self/fd").join(entry.file_name())).unwrap_or_default())
-    })
-}
-
-/// Why this process's input and outputs could not be those of a run on
-/// another host: that one has no input, and one stream for both outputs.
-pub fn streams_differ() -> Option<&'static str> {
-    let look = |fd: i32| {
-        // SAFETY: fstat fills the zeroed struct it is given.
-        unsafe {
-            let mut data: libc::stat = std::mem::zeroed();
-            (libc::fstat(fd, &mut data) == 0).then_some((data.st_dev, data.st_ino))
-        }
-    };
-    let null = std::fs::metadata("/dev/null").ok().map(|data| {
-        use std::os::unix::fs::MetadataExt;
-        (data.dev() as libc::dev_t, data.ino() as libc::ino_t)
-    });
-    // SAFETY: isatty only looks at the descriptor.
-    let terminal = unsafe { libc::isatty(0) } == 1;
-    if look(0).is_some_and(|input| !terminal && Some(input) != null) {
-        return Some("it reads input from here");
-    }
-    (look(1) != look(2)).then_some("its two outputs go to different places")
-}
-
 /// Whether the agent's command this process belongs to still runs. A
 /// stand-in can be started by others: a build tool may have kept its path,
 /// or a service the PATH it was started with.
@@ -155,18 +101,6 @@ fn changed(before: &[u8], now: impl Iterator<Item = (OsString, OsString)>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn flock_is_followed_only_in_its_plain_form() {
-        let under = |text: &str| {
-            let args: Vec<String> = text.split(' ').map(str::to_string).collect();
-            under_flock(&args).map(|(lock, command)| format!("{lock}|{}", command.join(" ")))
-        };
-        assert_eq!(under("-w 5 --nonblock /l cargo test -p x").as_deref(), Some("/l|cargo test -p x"));
-        for other in ["9", "-n 9", "/l", "/l -c x", "-u 9", "--fcntl /l cargo test", "-w"] {
-            assert_eq!(under(other), None, "{other}");
-        }
-    }
 
     #[test]
     fn only_variables_the_command_set_are_found() {

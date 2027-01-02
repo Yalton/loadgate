@@ -864,13 +864,16 @@ sessions and a made-up hog. Run it on a test machine or in a container.
 
 ## Offload
 
-A heavy test or lint run does not have to use this machine when a free host
-could run it from a copy of the working tree. The `[offload]` table says how
-to find one; loadgate itself knows nothing about the pool behind it.
+A heavy test or lint run does not belong on the machine somebody works at
+when a server can run it from a copy of the working tree. loadgate refuses
+it here and names the command that runs it there. It does not send it by
+itself: the agent sees where its job runs, and a job that cannot run there
+is reported and not started here in secret.
 
 It is off by default. `mode = "record"` writes down what would have been
-sent and runs every command here as before. `mode = "send"` also sends, but
-only from the repositories in `projects`; the others are still recorded.
+refused and runs every command here as before. `mode = "refuse"` refuses.
+loadgate knows nothing about the servers; `command` is what an agent is told
+to put in front of its words.
 
 ### Where a check is seen
 
@@ -892,100 +895,75 @@ it starts, with its final words:
   `python3`: a build tool that follows the link to its end would take
   loadgate for the interpreter. One called inside a script is not seen.
 
-A program that is not a listed check, or not in a repository with the
-`marker` file, is replaced by the real program at once: the next one of that
+A program that is not a listed check, or not in a git working tree, is replaced by the real program at once: the next one of that
 name in PATH. The same happens after any error on the way. When loadgate is
 gone, the links lead nowhere and the shell's search passes them over. Taking
 the names out of `stand_ins` turns all of it off, for running commands too.
 The cost is about 3 ms per start of such a program and under 1 ms per command.
 
-`flock [OPTIONS] LOCK COMMAND` is looked at as a whole when COMMAND is a
-listed check. When that is sent, a lock in `skip_locks` is not taken: it only
-keeps work on this machine apart. For any other lock the check stays, and so
-does a check that runs while a lock is already held. When the pool fails, the
-lock is taken first and only then the command runs here.
+### What is decided
 
-### What is sent
+The first line that fits decides:
 
-A check is sent only when all of this holds:
+1. The agent named a reason of the settings, and it still holds:
+   `LOADGATE_HERE=display cargo test`. It runs here.
+2. The command has such a reason by itself: it is one of the reason's
+   `commands`, or has one of its `words`. It runs here.
+3. It is not expected to take `min_cpu_seconds`. That is the median of the
+   last five runs with the same words in this repository. Runs of the same
+   kind do not count, since `cargo test` is a single test as well as a whole
+   suite. Words that never ran here run here once, unless the repository's
+   `heavy` list names their kind; the compiled-in list does not count.
+4. A git hook started it: it runs here, so that a commit or a push does not
+   fail for where its checks run.
+5. The repository has no `marker` file, so no server knows how to run it. It
+   runs here with a line that names the missing file, and is refused from the
+   day in `marker_needed_from`.
+6. Something ties it to this machine: a word of `never_words` (options that
+   write files wanted here or change sources), a path out of the working tree,
+   a file git ignores, a variable of the agent's command with such a path or a
+   name that looks like a secret, or an untracked file that looks like one
+   (`secret_files`). It runs here while a reason with `for_files` holds.
+7. It is refused with exit code 75.
 
-- This machine is busy (below), unless `only_when_busy = false`.
-- None of its words is on a `never_words` list: options that write files
-  wanted here or change sources, tests that need this machine's hardware,
-  benchmarks.
-- It is not timed: no word of `timing_words` in the agent's command and none
-  as the parent program. The `time` keyword inside a script is not seen. Not
-  inside `loadgate reserve` or `loadgate capped` either.
-- It uses no path out of the working tree and no file that git ignores.
-  Absolute paths into the tree are made relative, and a program from
-  `program_directories` counts by its name.
-- The variables that the agent's command set can go along: those that differ
-  from the environment the agent's shell was started with. The ones in
-  `local_variables` (a target directory, a job count) are left out. One with
-  a path outside the tree, or with a name that looks like a secret, keeps the
-  check here.
-- Its input is a terminal or `/dev/null`, and both outputs go to the same
-  place, since a pool returns one stream.
-- It is expected to take `min_cpu_seconds`: the median of the last five runs
-  with the same words in this repository. Runs of the same kind do not count,
-  since `cargo test` is a single test as well as a whole suite. Words that
-  never ran here stay, unless the repository's `heavy` list names their kind;
-  the compiled-in list does not count.
-- No untracked file, other than ignored ones, has a name that looks like a
-  secret (`secret_files`): a copy of the tree would take it along.
-- `extra_command` exits 0. Its answer is used again for
-  `extra_cache_seconds`, by all sessions.
-- `free_command` exits 0 and prints the host as its last word.
+The refusal says why the command is heavy, gives the exact command for a
+server with its directory and variables, says to wait or to stop but never to
+start it here in another way, and lists the reasons that hold today.
+`LOADGATE=local` changes nothing. Every decision goes to `offload.log` in the
+state directory with its reason, and with what the command cost if it ran. A
+command with a refused part teaches the ledger nothing.
 
-`LOADGATE=local` always keeps a command here. In record mode the look
-happens beside the running command and never delays it. Decisions go to
-`offload.log` in the state directory with what the command really cost and how
-busy the machine was.
+### Reasons
 
-### Busy
+Each `[[offload.reasons]]` is one exception the user grants: a name, a text,
+and if wanted the last day it holds. loadgate has none of its own. An agent
+names one in front of a command; a name that is unknown or over is refused.
 
-Every round the slice watcher writes `load.json` to the state directory:
-cores used, threads held back, free memory. Threads held back is the time
-that runnable threads waited because a slice had used up its quota
-(`throttled_usec` in cpu.stat), per second: what an agent feels as a slow
-build. Reserved runs do not count, since their quota is their purpose. The
-machine is busy once the average over `average_seconds` reaches
-`busy_threads`, or while less than `busy_free_gb` of memory is free. It stops
-being busy when the average has been under `calm_threads` for `calm_seconds`,
-so it does not flip with every command. Without a watcher it is never busy.
-
-### Sending
-
-The sender asks for a free host at that moment, never waits for one, and
-runs the offload `command` with the check's words after it:
-
-- One line on standard error says which host runs it and how to force a
-  local run. Output is passed on as it comes, mixed into one stream.
-- The exit status is the command's own. When it is one of `failure_codes`
-  and a line of error output starts with `failure_prefix`, the pool failed:
-  the sender says so and runs the check here from the start.
-- Signals are passed on, and the offload command gets a TERM when the sender
-  dies in any other way (on Linux), so a time limit of the agent's tool does
-  not leave a run behind.
-- A command with a part that ran elsewhere teaches the ledger nothing.
+A reason with `waits_for_game` is for jobs that need the graphics card or a
+display. While `agent_memory.game_command` says that a game runs, such a job
+waits, whatever memory is free, and says so. It starts when the game has
+ended, or is refused after `game_wait_seconds`. When the text of an agent's
+command names such a reason, the whole command waits, so a program loadgate
+has no stand-in for waits too. A graphics program that a script starts is
+seen only when it is in `stand_ins` or the reason was named.
 
 A repository says what its checks need in an `[offload]` table of its
 `.loadgate.toml`:
 
 ```toml
 [offload]
-prefix = "tools/on-the-pool"            # in front of the words; a path counts from the top of the tree
+prefix = "tools/on-the-pool"            # in front of the words there; a path counts from the top of the tree
 commands = ["tools/check-format"]       # more check commands, as signatures
 never_words = ["--nocapture"]           # more words that keep a check here
 variables = ["RUST_TEST_THREADS"]       # go along although they are local_variables
 program_directories = [".venv/bin"]     # programs the other host has by name, after the prefix
 ```
 
-`loadgate offload [report]` lists what would have been sent, marks the picks
+`loadgate offload [report]` lists what belongs on a server, marks the picks
 that turned out to be light, and counts why the others stayed. `loadgate
 offload replay` decides again for the commands in `runs.log`, from their text
-and today's settings, as if the machine had been busy and a host free; use it
-to see what a changed setting would do. It does not see into scripts.
+and today's settings; use it to see what a changed setting would do. It does
+not see into scripts.
 
 ## Configuration
 
@@ -1047,31 +1025,31 @@ job_oom_score  = 1000            # oom_score_adj of jobs and of sessions, only r
 session_oom_score = 400
 
 [offload]                        # see "Offload"
-mode           = "off"           # or "record", or "send"
-# projects       = ["my-app"]    # send only from these (main directory names); none: record only
-# command        = "pool run --host {host} --"   # needed to send
-failure_codes  = [69, 70, 75]    # with a line starting with failure_prefix: the pool failed
-# failure_prefix = "pool run:"
-# marker         = "pool.toml"   # a repository with this file is set up; needed
-# free_command   = "..."         # exits 0 and prints a free host as its last word; needed
-# extra_command  = "..."         # must exit 0 as well
-extra_cache_seconds = 10
-command_seconds = 10             # longest either command may take
+mode           = "off"           # or "record", or "refuse"
+# command        = "pool run --"  # runs a command on a server; unset: offload_command
+# marker         = "pool.toml"   # a repository with this file can run on a server; needed
+# marker_needed_from = "2027-01-31"  # from this day one without it is refused; unset: never
 min_cpu_seconds = 120
+game_wait_seconds = 600          # how long a job that needs the screen waits for a game to end
 stand_ins      = []              # program names to watch in scripts too: ["cargo", "flock", "pytest"]
-skip_locks     = []              # lock files a sent command need not take; * matches any characters
-timing_words   = ["time", "hyperfine", "perf", "..."]
-only_when_busy = true
-busy_threads   = 2.0             # threads held back by the shared limit, on average
-calm_threads   = 1.0             # no longer busy after calm_seconds under this
-calm_seconds   = 60
-average_seconds = 15
-busy_free_gb   = 16              # busy as well with less free memory
 commands       = ["cargo test", "cargo fmt --check", "pytest", "..."]     # these lists: defaults in config.rs
-never_words    = ["--fix", "--ignored", "gpu", "..."]
+never_words    = ["--fix", "--ignored", "..."]
 secret_files   = [".env", "*.pem", "*secret*", "..."]
 local_variables = ["PATH", "CARGO_TARGET_DIR", "..."]
 program_directories = ["/usr/bin", "~/.cargo/bin", "..."]
+
+[[offload.reasons]]              # why a heavy command may run here; default: none
+name           = "display"       # LOADGATE_HERE=display
+text           = "it needs the graphics card or a display"
+waits_for_game = true            # not while a game runs ([agent_memory] game_command)
+words          = ["gpu", "bench"]  # in a listed command: has the reason without naming it
+commands       = ["my-viewer"]   # so do these commands
+
+[[offload.reasons]]
+name           = "missing"
+text           = "the servers lack a program or file it needs"
+until          = "2027-01-31"    # the last day it holds
+for_files      = true            # also for what loadgate finds tied to this machine
 ```
 
 Hook registration in `~/.claude/settings.json` (user level, so it applies

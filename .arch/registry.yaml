@@ -105,9 +105,9 @@ ignore:
 concepts:
   - id: "gate"
     name: "Gate"
-    summary: Decides allow, advise or deny for one Bash tool call from its signature, the ledger class, the load and the configuration; hook entry points wrap it and fail open. Also decides which check commands (tests, lints, format checks) of a repository that is set up for it could run on a free host, logs that beside their real cost, and runs them there when switched on.
+    summary: Decides allow, advise or deny for one Bash tool call from its signature, the ledger class, the load and the configuration; hook entry points wrap it and fail open. Also decides which heavy check commands (tests, lints, format checks) belong on a server, refuses them here with the command that runs them there unless a reason from the settings holds, makes jobs that need the screen wait for a game to end, and logs each decision.
     reason: The decision is a pure function kept apart from the I/O around it so it can be tested and so a broken hook never blocks work.
-    paths: ["src/gate.rs", "src/hook.rs", "src/offload.rs", "src/offload/costs.rs", "src/offload/judge.rs", "src/offload/log.rs", "src/offload/run.rs", "src/offload/send.rs", "src/offload/stand_in.rs"]
+    paths: ["src/gate.rs", "src/hook.rs", "src/offload.rs", "src/offload/costs.rs", "src/offload/here.rs", "src/offload/judge.rs", "src/offload/log.rs", "src/offload/run.rs", "src/offload/stand_in.rs"]
   - id: "signature"
     name: "Command signature"
     summary: Turns command text into stable signatures meaning the same kind of command across runs.
@@ -122,7 +122,7 @@ concepts:
     name: "Local limits"
     summary: The capped runner, the systemd agents.slice backstop, the slice watcher that keeps the low CPU weight and a shared core limit on agent slices of any name (a higher one while nobody is at the desktop), reserved runs that hold a fixed share of that limit, and the builds slice that puts every metered build under one memory limit after a free-memory check, and the memory limit the agent slices and the builds share (lower while a game runs), kept by moving the limit of the builds slice and by marking processes for whatever frees memory; they limit CPU and memory taken by agent commands regardless of the gate.
     reason: These act on the machine through systemd and do not depend on the ledger or gate decisions.
-    paths: ["src/capped.rs", "src/backstop.rs", "src/slices.rs", "src/slices/limit.rs", "src/slices/load.rs", "src/slices/presence.rs", "src/slices/reservation.rs", "src/slices/reserve.rs", "src/slices/shared.rs", "src/slices/unit.rs", "src/slices/builds.rs", "src/slices/builds/linux.rs"]
+    paths: ["src/capped.rs", "src/backstop.rs", "src/slices.rs", "src/slices/limit.rs", "src/slices/presence.rs", "src/slices/reservation.rs", "src/slices/reserve.rs", "src/slices/shared.rs", "src/slices/unit.rs", "src/slices/builds.rs", "src/slices/builds/linux.rs"]
   - id: "config"
     name: "Configuration"
     summary: Loads the user configuration file (thresholds, offload command, ledger paths); a missing file means defaults. Also runs the check commands the file names, with a time limit.
@@ -159,7 +159,7 @@ boundaries: []
 flags:
   - name: offload
     concept: gate
-    purpose: "Trial: record which heavy checks a free host could run (offload.mode = record), and send them there (mode = send, not switched on). Off by default."
+    purpose: "Record which heavy checks belong on a server (offload.mode = record), or refuse them here and name the command that runs them there (mode = refuse). Off by default."
     expires: 2027-01-12
     bead: lg-4uj
   - name: deny-heavy-commands

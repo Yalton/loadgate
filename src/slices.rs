@@ -28,8 +28,7 @@ use std::time::{Duration, Instant};
 
 pub mod builds;
 mod limit;
-pub mod load;
-mod presence;
+pub mod presence;
 pub mod reservation;
 pub mod reserve;
 pub mod shared;
@@ -537,7 +536,6 @@ fn watch(interval: Duration) -> Result<bool, Error> {
     let dir = locate()?;
     let mut settings = load_settings()?;
     let mut meter = Meter::default();
-    let mut gauge = load::Gauge::default();
     let monitor = presence::Monitor::start();
     let games = presence::GameWatch::start();
     let mut keeper = shared::Keeper::default();
@@ -598,9 +596,6 @@ fn watch(interval: Duration) -> Result<bool, Error> {
                         println!("{line}");
                     }
                     last_kept = kept;
-                }
-                if let Some(offload) = config.as_ref().map(|config| &config.offload).filter(|offload| offload.record) {
-                    gauge.round(&dir, &slices, &settings, in_force.as_ref().map(|(cores, _)| *cores), &offload.busy);
                 }
                 if let Some((limit, _)) = in_force.clone() {
                     let announce = |ended: &Option<Ended>| beat(None, ended, &in_force, &memory);
