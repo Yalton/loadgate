@@ -16,16 +16,13 @@ use offload_table::RawOffload;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
-    /// 1-minute load average; heavy commands are denied at or above this.
-    pub load_threshold: f64,
     /// 90th-percentile CPU seconds at which a signature can be heavy.
     pub heavy_cpu_seconds: f64,
     /// Average cores at which a signature can be heavy.
     pub heavy_cores: f64,
-    /// Average cores at which a signature is saturating (advisory only).
+    /// Average cores at which a signature is saturating.
     pub saturate_cores: f64,
-    /// Prefix the deny message tells the agent to rerun with, e.g.
-    /// `vapula run --`. None: only `loadgate capped` is suggested.
+    /// Prefix that runs a command on a server, e.g. `vapula run --`.
     pub offload_command: Option<String>,
     /// Default core quota for `loadgate capped`.
     pub capped_cores: u32,
@@ -448,7 +445,6 @@ impl RawAgentSlices {
 /// The file as written; every key is optional.
 #[derive(Debug, Default, Deserialize)]
 struct RawConfig {
-    load_threshold: Option<f64>,
     heavy_cpu_seconds: Option<f64>,
     heavy_cores: Option<f64>,
     saturate_cores: Option<f64>,
@@ -481,7 +477,6 @@ impl Config {
     /// Defaults for a machine with `cores` logical cores.
     pub fn defaults(cores: usize) -> Config {
         Config {
-            load_threshold: 24.0,
             heavy_cpu_seconds: 120.0,
             heavy_cores: 3.0,
             saturate_cores: 0.75 * cores as f64,
@@ -516,7 +511,6 @@ impl Config {
         agent_slices.builds_min_cores = builds.min_cores;
         let agent_memory = raw.agent_memory.map(|memory| memory.resolve(&builds, &agent_slices)).transpose()?;
         Ok(Config {
-            load_threshold: raw.load_threshold.unwrap_or(defaults.load_threshold),
             heavy_cpu_seconds: raw.heavy_cpu_seconds.unwrap_or(defaults.heavy_cpu_seconds),
             heavy_cores: raw.heavy_cores.unwrap_or(defaults.heavy_cores),
             saturate_cores: raw.saturate_cores.unwrap_or(defaults.saturate_cores),
@@ -586,7 +580,6 @@ mod tests {
     #[test]
     fn defaults_match_the_spec() {
         let config = Config::defaults(16);
-        assert_eq!(config.load_threshold, 24.0);
         assert_eq!(config.heavy_cpu_seconds, 120.0);
         assert_eq!(config.heavy_cores, 3.0);
         assert_eq!(config.saturate_cores, 12.0);
@@ -607,7 +600,6 @@ mod tests {
     #[test]
     fn spec_example_parses() {
         let text = r#"
-load_threshold     = 24          # 1-minute load average
 heavy_cpu_seconds  = 120
 heavy_cores        = 3
 saturate_cores     = 12
@@ -621,10 +613,10 @@ capped_cores       = 4
 
     #[test]
     fn partial_file_overrides_only_its_keys() {
-        let config = Config::from_toml("load_threshold = 30.5\ncapped_cores = 2\n", 16).unwrap();
-        assert_eq!(config.load_threshold, 30.5);
+        let config = Config::from_toml("heavy_cpu_seconds = 180.5\ncapped_cores = 2\n", 16).unwrap();
+        assert_eq!(config.heavy_cpu_seconds, 180.5);
         assert_eq!(config.capped_cores, 2);
-        assert_eq!(config.heavy_cpu_seconds, 120.0);
+        assert_eq!(config.heavy_cores, 3.0);
         assert_eq!(config.saturate_cores, 12.0);
     }
 
@@ -636,12 +628,12 @@ capped_cores       = 4
 
     #[test]
     fn unknown_keys_are_ignored() {
-        assert!(Config::from_toml("future_key = 1\n", 16).is_ok());
+        assert!(Config::from_toml("future_key = 1\nload_threshold = 24\n", 16).is_ok());
     }
 
     #[test]
     fn wrong_type_is_an_error() {
-        assert!(Config::from_toml("load_threshold = \"high\"\n", 16).is_err());
+        assert!(Config::from_toml("heavy_cpu_seconds = \"high\"\n", 16).is_err());
     }
 
     #[test]
@@ -782,10 +774,10 @@ min_cores = 0.5
         let dir = std::env::temp_dir().join(format!("loadgate-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
-        std::fs::write(&path, "load_threshold = 20\n").unwrap();
+        std::fs::write(&path, "capped_cores = 2\n").unwrap();
         let config = Config::load_from(&path, 16).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(config.load_threshold, 20.0);
+        assert_eq!(config.capped_cores, 2);
     }
 
     #[test]

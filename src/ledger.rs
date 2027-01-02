@@ -163,6 +163,7 @@ impl Entry {
 }
 
 impl Ledger {
+    #[cfg(test)]
     pub fn find(&self, root: Option<&str>, signature: &str) -> Option<&Entry> {
         self.entries
             .iter()
@@ -348,9 +349,8 @@ fn read_ledger(dir: &Path) -> Ledger {
         .unwrap_or_default()
 }
 
-/// The ledger as last folded, without taking the lock. For the gate.
-/// None when the file exists but cannot be read or understood; a missing
-/// file is an empty ledger.
+/// The ledger as last folded, without taking the lock.
+#[cfg(test)]
 pub fn load(dir: &Path) -> Option<Ledger> {
     match std::fs::read(dir.join("ledger.json")) {
         Ok(bytes) => serde_json::from_slice(&bytes).ok(),

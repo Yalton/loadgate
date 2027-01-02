@@ -15,38 +15,37 @@ fn read_stdin() -> Vec<u8> {
     input
 }
 
-/// `--harness NAME`, `--meter` and `--record-only` after `hook pre` or `hook post`. Unknown
-/// words are ignored: a hook must not fail because of its arguments.
-pub fn options(args: &[String]) -> (Harness, bool, bool) {
+/// `--harness NAME` and `--meter` after `hook pre` or `hook post`.
+/// `--record-only` and other unknown words are accepted and ignored so
+/// already-installed hooks keep working.
+pub fn options(args: &[String]) -> (Harness, bool) {
     let mut harness = Harness::Claude;
     let mut meter = false;
-    let mut record_only = false;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--harness" => harness = rest.next().and_then(|name| Harness::parse(name)).unwrap_or(harness),
             "--meter" => meter = true,
-            "--record-only" => record_only = true,
             _ => {}
         }
     }
-    (harness, meter, record_only)
+    (harness, meter)
 }
 
 /// `LOADGATE_OFF` set to anything but empty or 0 in the harness's
-/// environment makes the before-hook do nothing: no deny, no rewrite.
+/// environment makes the before-hook do nothing: no rewrite.
 fn switched_off() -> bool {
     std::env::var_os("LOADGATE_OFF").is_some_and(|value| !value.is_empty() && value != "0")
 }
 
-/// Before a shell command: the gate. Prints a deny, an advisory or a
-/// metered rewrite in the harness's format, or nothing.
-pub fn pre(harness: Harness, meter: bool, record_only: bool) {
+/// Before a shell command: print a metered rewrite in the harness's format,
+/// or nothing.
+pub fn pre(harness: Harness, meter: bool) {
     let input = read_stdin();
     if switched_off() {
         return;
     }
-    if let Ok(Some(output)) = std::panic::catch_unwind(|| gate::run(&input, harness, meter, record_only)) {
+    if let Ok(Some(output)) = std::panic::catch_unwind(|| gate::run(&input, harness, meter)) {
         println!("{output}");
     }
 }

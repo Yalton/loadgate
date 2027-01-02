@@ -105,8 +105,8 @@ ignore:
 concepts:
   - id: "gate"
     name: "Gate"
-    summary: Decides allow, advise or deny for one Bash tool call from its signature, the ledger class, the load and the configuration; hook entry points wrap it and fail open. Also decides which heavy check commands (tests, lints, format checks) belong on a server, refuses them here with the command that runs them there unless a reason from the settings holds, makes jobs that need the screen wait for a game to end, and logs each decision.
-    reason: The decision is a pure function kept apart from the I/O around it so it can be tested and so a broken hook never blocks work.
+    summary: Rewrites shell commands to run under the meter on harnesses without a shell prefix; hook entry points wrap it and fail open. Also decides which heavy check commands (tests, lints, format checks) belong on a server, refuses them here with the command that runs them there unless a reason from the settings holds, makes jobs that need the screen wait for a game to end, and logs each decision.
+    reason: Keeps harness hook parsing and rewrite formatting separate from metering and server offload so a broken hook never blocks work.
     paths: ["src/gate.rs", "src/hook.rs", "src/offload.rs", "src/offload/costs.rs", "src/offload/here.rs", "src/offload/judge.rs", "src/offload/log.rs", "src/offload/run.rs", "src/offload/stand_in.rs"]
   - id: "signature"
     name: "Command signature"
@@ -156,12 +156,7 @@ boundaries: []
 #     concept: scheduler
 #     purpose: Gate the v2 scheduler during rollout.
 #     expires: 2026-12-01
-flags:
-  - name: deny-heavy-commands
-    concept: gate
-    purpose: "Refuse heavy commands while the machine is loaded (loadgate hook pre without --record-only). Installed record-only."
-    expires: 2027-01-12
-    bead: lg-h8l
+flags: []
 
 # Code scheduled for deletion.
 #   - id: old-queue

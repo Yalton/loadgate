@@ -23,11 +23,10 @@ loadgate: keep heavy agent commands off a busy workstation
 Usage: loadgate <command>
 
 Commands:
-  hook pre [--harness NAME] [--meter] [--record-only]
+  hook pre [--harness NAME] [--meter]
                         Before-command hook (reads JSON on stdin). NAME is
                         claude (default), codex, antigravity or opencode; --meter rewrites the command to run
-                        under `loadgate metered`; --record-only never
-                        denies
+                        under `loadgate metered`
   hook post             After-command hook (reads JSON on stdin)
   metered [--session ID] COMMAND
                         Run COMMAND and record its CPU use
@@ -161,8 +160,8 @@ fn main() -> ExitCode {
         // The hooks fail open and stay silent: they print nothing and exit
         // 0 whatever happens, so a registered hook can never block work.
         Ok(Command::HookPre) => {
-            let (harness, meter, record_only) = hook::options(&args[2..]);
-            hook::pre(harness, meter, record_only);
+            let (harness, meter) = hook::options(&args[2..]);
+            hook::pre(harness, meter);
             ExitCode::SUCCESS
         }
         Ok(Command::HookPost) => {

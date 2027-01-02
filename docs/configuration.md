@@ -22,16 +22,14 @@ so.
 |---|---|
 | `runs.log` | one line per measured run: CPU and wall time, signature, repository, session, peak memory. `runs.log.1` is the previous file |
 | `ledger.json` | the last 8 runs per signature; entries not seen for 30 days are dropped |
-| `gate.log` | denies, overrides and advisories, one JSON object per line |
 
 ## Configuration keys
 
 ```toml
-load_threshold     = 24          # 1-minute load average; deny heavy commands at or above this
 heavy_cpu_seconds  = 120
 heavy_cores        = 3
-saturate_cores     = 12          # default: 0.75 × cores; advisory only, never a deny by itself
-offload_command    = "pool run --"   # names the server command suggested in refusals; omit to suggest only `loadgate capped`
+saturate_cores     = 12          # default: 0.75 × cores
+offload_command    = "pool run --"   # names the server command suggested in refusals ([offload] and [builds])
 capped_cores       = 4
 
 [agent_slices]                   # low CPU weight and a shared limit for agent slices; no patterns: nothing is matched
@@ -145,7 +143,7 @@ which of these gave each entry its class: `measured`, `seed` or
 
 | Variable | Effect |
 |---|---|
-| `LOADGATE=local` | in front of any command: skips the load gate and the pre-build memory check only; the server offload rule still applies (override that with `LOADGATE_HERE=<reason>`); the command still runs in the builds slice |
+| `LOADGATE=local` | in front of any command: skips the pre-build memory check only; the server offload rule still applies (override that with `LOADGATE_HERE=<reason>`); the command still runs in the builds slice |
 | `LOADGATE_OFF=1` | in a harness's environment: the before-hook does nothing (no deny, no rewrite) |
 | `LOADGATE_HERE=<reason>` | in front of a command: name an `[offload.reasons]` entry so it may run locally; each use is logged |
 | `LOADGATE_CONFIG` | path of the configuration file |

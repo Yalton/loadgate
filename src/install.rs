@@ -30,7 +30,6 @@ pub fn settings_json(exe: &Path) -> String {
     let settings = serde_json::json!({
         "env": { "CLAUDE_CODE_SHELL_PREFIX": shell_link(exe).to_string_lossy() },
         "hooks": {
-            "PreToolUse": hook("pre"),
             "PostToolUse": hook("post"),
             "PostToolUseFailure": hook("post")
         }
@@ -40,21 +39,16 @@ pub fn settings_json(exe: &Path) -> String {
 
 pub const SAMPLE_CONFIG: &str = r#"# Every key is optional; the values shown are the defaults.
 
-# Heavy commands are denied when the 1-minute load average is at or above
-# this, or when twice this many tasks are runnable.
-load_threshold = 24
-
 # A command is heavy when its 90th-percentile CPU seconds and its average
 # cores both reach these.
 heavy_cpu_seconds = 120
 heavy_cores = 3
 
-# Average cores at which a heavy command is also "saturating" (it gets a
-# note even when the machine is not loaded). Default: 0.75 x logical cores.
+# Average cores at which a heavy command is also "saturating".
+# Default: 0.75 x logical cores.
 # saturate_cores = 12
 
-# Prefix that runs a command somewhere else. Denies tell the agent to rerun
-# with it. Unset: denies suggest `loadgate capped --`.
+# Prefix that runs a command on a server. Used by [offload] and [builds].
 # offload_command = "vapula run --"
 
 # Cores `loadgate capped` allows when --cores is not given.
@@ -87,7 +81,7 @@ pub fn text(exe: &Path, link_exists: bool, config_path: Option<&Path>) -> String
     let mut out = String::new();
     out.push_str(
         "loadgate install: nothing was changed. `loadgate install --apply` does steps\n\
-         1 and 2 for you (add --record-only to measure without denying). By hand:\n\n",
+         1 and 2 for you. By hand:\n\n",
     );
     out.push_str("1. Give the binary its second name (the meter runs under it):\n\n");
     if link_exists {
@@ -97,8 +91,7 @@ pub fn text(exe: &Path, link_exists: bool, config_path: Option<&Path>) -> String
     }
     out.push_str(
         "2. Merge this into ~/.claude/settings.json. Keep the hooks that are\n   \
-         already there: add each entry below to the list of the same name.\n   \
-         For recording only, leave out \"PreToolUse\".\n\n",
+         already there: add each entry below to the list of the same name.\n\n",
     );
     out.push_str(&settings_json(exe));
     out.push_str("\n\n");
@@ -116,7 +109,7 @@ pub fn text(exe: &Path, link_exists: bool, config_path: Option<&Path>) -> String
 }
 
 const USAGE: &str = "\
-Usage: loadgate install [--apply [--harness NAME] [--record-only] [--settings FILE]]
+Usage: loadgate install [--apply [--harness NAME] [--settings FILE]]
 
   (no option)      Print what to add to Claude Code's settings; change nothing
   --apply          Make the changes: create the loadgate-shell link and merge
@@ -124,8 +117,6 @@ Usage: loadgate install [--apply [--harness NAME] [--record-only] [--settings FI
                    old file is kept beside it as a backup. Safe to repeat.
   --harness NAME   With --apply: claude (default), codex, antigravity or
                    opencode. Each has its own file; see the README
-  --record-only    With --apply: measure commands but never deny (leaves out,
-                   or removes, the PreToolUse hook)
   --settings FILE  With --apply: the file to change (default: the harness's
                    own, e.g. ~/.claude/settings.json)
 ";
@@ -145,7 +136,7 @@ fn is_loadgate_hook(entry: &serde_json::Value) -> bool {
 /// Merge loadgate's entries into the text of a settings file. Everything
 /// else in the file is kept, in its order. Entries from an earlier run are
 /// replaced, so applying twice changes nothing more.
-pub fn merged(existing: &str, exe: &Path, record_only: bool) -> Result<String, String> {
+pub fn merged(existing: &str, exe: &Path) -> Result<String, String> {
     use serde_json::Value;
     let mut settings: Value = if existing.trim().is_empty() {
         Value::Object(Default::default())
@@ -162,7 +153,7 @@ pub fn merged(existing: &str, exe: &Path, record_only: bool) -> Result<String, S
     let hooks = root.entry("hooks").or_insert_with(|| Value::Object(Default::default()));
     let hooks = hooks.as_object_mut().ok_or("\"hooks\" is not an object")?;
     for event in ["PreToolUse", "PostToolUse", "PostToolUseFailure"] {
-        let wanted = !(record_only && event == "PreToolUse");
+        let wanted = event != "PreToolUse";
         if !wanted && !hooks.contains_key(event) {
             continue;
         }
@@ -197,28 +188,19 @@ pub fn harness_file(harness: Harness, home: &Path) -> PathBuf {
     }
 }
 
-fn pre_command(exe: &Path, harness: Harness, record_only: bool) -> String {
-    format!(
-        "{} hook pre --harness {} --meter{}",
-        exe.display(),
-        harness.name(),
-        if record_only { " --record-only" } else { "" }
-    )
+fn pre_command(exe: &Path, harness: Harness) -> String {
+    format!("{} hook pre --harness {} --meter", exe.display(), harness.name())
 }
 
 /// The new text of a harness's file. Everything else in it is kept.
-/// Other harnesses keep their before-hook in record-only mode, because it
-/// is also what meters the command.
-pub fn merged_for(harness: Harness, existing: &str, exe: &Path, record_only: bool) -> Result<String, String> {
+pub fn merged_for(harness: Harness, existing: &str, exe: &Path) -> Result<String, String> {
     use serde_json::{json, Value};
     if harness == Harness::Claude {
-        return merged(existing, exe, record_only);
+        return merged(existing, exe);
     }
     if harness == Harness::OpenCode {
         let path = serde_json::to_string(&exe.to_string_lossy()).map_err(|err| err.to_string())?;
-        return Ok(OPENCODE_PLUGIN
-            .replace("\"__LOADGATE__\"", &path)
-            .replace("__RECORD_ONLY__", if record_only { "true" } else { "false" }));
+        return Ok(OPENCODE_PLUGIN.replace("\"__LOADGATE__\"", &path));
     }
     let mut settings: Value = if existing.trim().is_empty() {
         Value::Object(Default::default())
@@ -226,7 +208,7 @@ pub fn merged_for(harness: Harness, existing: &str, exe: &Path, record_only: boo
         serde_json::from_str(existing).map_err(|err| format!("it is not valid JSON ({err})"))?
     };
     let root = settings.as_object_mut().ok_or("its top level is not an object")?;
-    let pre = pre_command(exe, harness, record_only);
+    let pre = pre_command(exe, harness);
     let post = format!("{} hook post", exe.display());
     // (before event, after event, matcher, timeout)
     let (before, after, matcher, timeout) = match harness {
@@ -261,7 +243,7 @@ fn harness_note(harness: Harness) -> &'static str {
     }
 }
 
-fn apply(exe: &Path, settings: &Path, harness: Harness, record_only: bool) -> Result<(), String> {
+fn apply(exe: &Path, settings: &Path, harness: Harness) -> Result<(), String> {
     let link = shell_link(exe);
     if harness != Harness::Claude {
         // Only Claude Code uses the shell-prefix link.
@@ -276,7 +258,7 @@ fn apply(exe: &Path, settings: &Path, harness: Harness, record_only: bool) -> Re
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => return Err(format!("cannot read {}: {err}", settings.display())),
     };
-    let text = merged_for(harness, existing.as_deref().unwrap_or(""), exe, record_only)
+    let text = merged_for(harness, existing.as_deref().unwrap_or(""), exe)
         .map_err(|problem| format!("{} was not changed: {problem}", settings.display()))?;
     if existing.as_deref() == Some(text.as_str()) {
         println!("{} is already set up.", settings.display());
@@ -301,11 +283,6 @@ fn apply(exe: &Path, settings: &Path, harness: Harness, record_only: bool) -> Re
             })?;
         println!("Updated {}.", settings.display());
     }
-    if record_only {
-        println!("Mode: record only. Commands are measured; nothing is denied.");
-    } else {
-        println!("Mode: record and gate. Heavy commands are denied while the machine is loaded.");
-    }
     println!("{}", harness_note(harness));
     Ok(())
 }
@@ -313,7 +290,6 @@ fn apply(exe: &Path, settings: &Path, harness: Harness, record_only: bool) -> Re
 /// `loadgate install`. Returns the process exit code.
 pub fn command(args: &[String]) -> u8 {
     let mut apply_changes = false;
-    let mut record_only = false;
     let mut settings: Option<PathBuf> = None;
     let mut harness = Harness::Claude;
     let mut rest = args.iter();
@@ -324,7 +300,8 @@ pub fn command(args: &[String]) -> u8 {
                 return 0;
             }
             "--apply" => apply_changes = true,
-            "--record-only" => record_only = true,
+            // Accepted and ignored so existing install commands keep working.
+            "--record-only" => {}
             "--harness" => match rest.next().and_then(|name| Harness::parse(name)) {
                 Some(named) => harness = named,
                 None => {
@@ -347,8 +324,8 @@ pub fn command(args: &[String]) -> u8 {
             }
         }
     }
-    if !apply_changes && (record_only || settings.is_some() || harness != Harness::Claude) {
-        eprintln!("loadgate install: --record-only, --settings and --harness need --apply\n\n{USAGE}");
+    if !apply_changes && (settings.is_some() || harness != Harness::Claude) {
+        eprintln!("loadgate install: --settings and --harness need --apply\n\n{USAGE}");
         return 2;
     }
     let exe = match std::env::current_exe() {
@@ -370,7 +347,7 @@ pub fn command(args: &[String]) -> u8 {
             return 1;
         }
     };
-    match apply(&exe, &settings, harness, record_only) {
+    match apply(&exe, &settings, harness) {
         Ok(()) => 0,
         Err(problem) => {
             eprintln!("loadgate install: {problem}");
@@ -387,16 +364,16 @@ mod tests {
     const EXE: &str = "/home/u/.cargo/bin/loadgate";
 
     #[test]
-    fn install_settings_are_valid_json_with_the_three_hooks_and_the_prefix() {
+    fn install_settings_are_valid_json_with_the_post_hooks_and_the_prefix() {
         let value: serde_json::Value = serde_json::from_str(&settings_json(Path::new(EXE))).unwrap();
         assert_eq!(value["env"]["CLAUDE_CODE_SHELL_PREFIX"], "/home/u/.cargo/bin/loadgate-shell");
-        for (event, subcommand) in [("PreToolUse", "pre"), ("PostToolUse", "post"), ("PostToolUseFailure", "post")] {
+        for event in ["PostToolUse", "PostToolUseFailure"] {
             let entry = &value["hooks"][event][0];
             assert_eq!(entry["matcher"], "Bash", "{event}");
             assert_eq!(entry["hooks"][0]["type"], "command");
-            assert_eq!(entry["hooks"][0]["command"], format!("{EXE} hook {subcommand}"));
+            assert_eq!(entry["hooks"][0]["command"], format!("{EXE} hook post"));
         }
-        assert_eq!(value["hooks"].as_object().unwrap().len(), 3);
+        assert_eq!(value["hooks"].as_object().unwrap().len(), 2);
     }
 
     #[test]
@@ -440,13 +417,13 @@ mod tests {
 
     #[test]
     fn install_apply_keeps_existing_settings_and_adds_ours() {
-        let text = merged(EXISTING, Path::new(EXE), false).unwrap();
+        let text = merged(EXISTING, Path::new(EXE)).unwrap();
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["model"], "x");
         assert_eq!(value["env"]["KEEP"], "1");
         assert_eq!(value["env"]["CLAUDE_CODE_SHELL_PREFIX"], "/home/u/.cargo/bin/loadgate-shell");
         assert_eq!(commands(&value, "Stop"), ["other stop"]);
-        assert_eq!(commands(&value, "PreToolUse"), ["/h/guard.py".to_string(), format!("{EXE} hook pre")]);
+        assert_eq!(commands(&value, "PreToolUse"), ["/h/guard.py"]);
         assert_eq!(commands(&value, "PostToolUse"), ["python3 bridge.py tool".to_string(), format!("{EXE} hook post")]);
         assert_eq!(commands(&value, "PostToolUseFailure"), [format!("{EXE} hook post")]);
         // Top-level keys keep their order.
@@ -456,72 +433,64 @@ mod tests {
 
     #[test]
     fn install_apply_twice_changes_nothing_more_and_follows_a_moved_binary() {
-        let once = merged(EXISTING, Path::new(EXE), false).unwrap();
-        assert_eq!(merged(&once, Path::new(EXE), false).unwrap(), once);
-        let moved = merged(&once, Path::new("/opt/loadgate"), false).unwrap();
+        let once = merged(EXISTING, Path::new(EXE)).unwrap();
+        assert_eq!(merged(&once, Path::new(EXE)).unwrap(), once);
+        let moved = merged(&once, Path::new("/opt/loadgate")).unwrap();
         let value: serde_json::Value = serde_json::from_str(&moved).unwrap();
-        assert_eq!(commands(&value, "PreToolUse"), ["/h/guard.py", "/opt/loadgate hook pre"]);
+        assert_eq!(commands(&value, "PreToolUse"), ["/h/guard.py"]);
         assert_eq!(commands(&value, "PostToolUseFailure"), ["/opt/loadgate hook post"]);
     }
 
     #[test]
-    fn install_apply_record_only_has_no_pre_hook_and_removes_an_earlier_one() {
-        let value: serde_json::Value = serde_json::from_str(&merged(EXISTING, Path::new(EXE), true).unwrap()).unwrap();
-        assert_eq!(commands(&value, "PreToolUse"), ["/h/guard.py"]);
-        assert_eq!(commands(&value, "PostToolUse").len(), 2);
-        let gated = merged("", Path::new(EXE), false).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&merged(&gated, Path::new(EXE), true).unwrap()).unwrap();
+    fn install_apply_removes_an_earlier_claude_pre_hook() {
+        let old = format!(r#"{{"hooks":{{"PreToolUse":[{{"matcher":"Bash","hooks":[{{"type":"command","command":"{EXE} hook pre"}}]}}]}}}}"#);
+        let value: serde_json::Value = serde_json::from_str(&merged(&old, Path::new(EXE)).unwrap()).unwrap();
         assert!(value["hooks"].get("PreToolUse").is_none());
         assert_eq!(commands(&value, "PostToolUse"), [format!("{EXE} hook post")]);
     }
 
     #[test]
     fn install_apply_refuses_a_file_it_cannot_understand() {
-        assert!(merged("{not json", Path::new(EXE), false).is_err());
-        assert!(merged("[]", Path::new(EXE), false).is_err());
-        assert!(merged("{\"hooks\": {\"PostToolUse\": 3}}", Path::new(EXE), false).is_err());
+        assert!(merged("{not json", Path::new(EXE)).is_err());
+        assert!(merged("[]", Path::new(EXE)).is_err());
+        assert!(merged("{\"hooks\": {\"PostToolUse\": 3}}", Path::new(EXE)).is_err());
     }
 
-    fn harness_value(harness: Harness, existing: &str, record_only: bool) -> serde_json::Value {
-        serde_json::from_str(&merged_for(harness, existing, Path::new(EXE), record_only).unwrap()).unwrap()
+    fn harness_value(harness: Harness, existing: &str) -> serde_json::Value {
+        serde_json::from_str(&merged_for(harness, existing, Path::new(EXE)).unwrap()).unwrap()
     }
 
     #[test]
     fn install_codex_hooks_are_added_beside_existing_ones() {
         let existing = r#"{"description":"d","hooks":{"PostToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"other"}]}]}}"#;
-        let value = harness_value(Harness::Codex, existing, false);
+        let value = harness_value(Harness::Codex, existing);
         assert_eq!(value["description"], "d");
         assert_eq!(commands(&value, "PreToolUse"), [format!("{EXE} hook pre --harness codex --meter")]);
         assert_eq!(value["hooks"]["PreToolUse"][0]["matcher"], "Bash");
         assert_eq!(commands(&value, "PostToolUse"), ["other".to_string(), format!("{EXE} hook post")]);
-        // Record only keeps the before-hook, which meters, and tells it not to deny.
-        let value = harness_value(Harness::Codex, existing, true);
-        assert_eq!(commands(&value, "PreToolUse"), [format!("{EXE} hook pre --harness codex --meter --record-only")]);
         // Repeating changes nothing more.
-        let once = merged_for(Harness::Codex, existing, Path::new(EXE), false).unwrap();
-        assert_eq!(merged_for(Harness::Codex, &once, Path::new(EXE), false).unwrap(), once);
+        let once = merged_for(Harness::Codex, existing, Path::new(EXE)).unwrap();
+        assert_eq!(merged_for(Harness::Codex, &once, Path::new(EXE)).unwrap(), once);
     }
 
     #[test]
     fn install_antigravity_writes_one_named_group() {
         let existing = r#"{"vapula":{"Stop":[{"hooks":[{"type":"command","command":"x"}]}]}}"#;
-        let value = harness_value(Harness::Antigravity, existing, true);
+        let value = harness_value(Harness::Antigravity, existing);
         assert_eq!(value["vapula"]["Stop"][0]["hooks"][0]["command"], "x");
         let pre = &value["loadgate"]["PreToolUse"][0];
         assert_eq!(pre["matcher"], "run_command");
-        assert_eq!(pre["hooks"][0]["command"], format!("{EXE} hook pre --harness antigravity --meter --record-only"));
+        assert_eq!(pre["hooks"][0]["command"], format!("{EXE} hook pre --harness antigravity --meter"));
         assert_eq!(value["loadgate"]["PostToolUse"][0]["hooks"][0]["command"], format!("{EXE} hook post"));
-        let once = merged_for(Harness::Antigravity, existing, Path::new(EXE), true).unwrap();
-        assert_eq!(merged_for(Harness::Antigravity, &once, Path::new(EXE), true).unwrap(), once);
+        let once = merged_for(Harness::Antigravity, existing, Path::new(EXE)).unwrap();
+        assert_eq!(merged_for(Harness::Antigravity, &once, Path::new(EXE)).unwrap(), once);
     }
 
     #[test]
-    fn install_opencode_plugin_gets_the_binary_path_and_mode() {
-        let text = merged_for(Harness::OpenCode, "old plugin text", Path::new(EXE), true).unwrap();
+    fn install_opencode_plugin_gets_the_binary_path() {
+        let text = merged_for(Harness::OpenCode, "old plugin text", Path::new(EXE)).unwrap();
         assert!(text.contains(r#"const LOADGATE = "/home/u/.cargo/bin/loadgate""#), "{text}");
-        assert!(text.contains("const RECORD_ONLY = true"));
         assert!(!text.contains("__"));
-        assert!(merged_for(Harness::OpenCode, "", Path::new(EXE), false).unwrap().contains("const RECORD_ONLY = false"));
     }
 
     #[test]

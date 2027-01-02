@@ -45,110 +45,14 @@ string; with none configured, loadgate offers only a capped local run.
 6. **Builds slice**: one memory limit for every build the meter starts, and
    a free-memory check before each one (see "Builds slice").
 
-## The gate
+## The gate (removed)
 
-### Decision
-
-For each Bash tool call the hook computes the command's signatures (below)
-and looks them up in the ledger. It then decides:
-
-| Ledger says | Machine load | Decision |
-|---|---|---|
-| unknown or light | any | allow |
-| heavy | below threshold | allow |
-| heavy | at or above threshold | deny |
-| saturating | below threshold | allow, with a one-line advisory |
-| saturating | at or above threshold | deny |
-
-Nothing is refused on an idle machine (owner decision, 2026-11-13). A heavy
-command is never denied for being heavy, only for arriving when the machine
-is already loaded.
-
-"Saturating" is a second class above "heavy": a command whose measured
-average core use is at least `saturate_cores` (default: 75% of the
-machine's cores). A pressure-only gate lets such a command through on an
-idle machine, which is what happened on 2026-11-13. The owner chose not to
-deny it. Instead the hook allows it and attaches one line of context for
-the agent, for example: "loadgate: this command used 14 of 16 cores last
-run; `vapula run -- ...` would run it elsewhere." The agent decides.
-Protection of the desktop in this case comes from the backstop, not the
-gate. The advisory is returned as `additionalContext` with no
-`permissionDecision`, so the hook does not also approve a command the user
-would otherwise be asked about. The model receives it as
-`PreToolUse:Bash hook additional context: <text>` (confirmed in a real
-session, with and without `permissionDecision: "allow"`).
-
-The threshold is the 1-minute load average, default 24 on this 16-core
-machine (the owner's range is 20 to 30, which they find tolerable). It is
-configured as an absolute number, because that is the number the owner sees
-in `uptime`. Load average lags a sudden spike by tens of seconds, so the
-hook also treats the machine as loaded when the count of currently runnable
-tasks (fourth field of `/proc/loadavg`) is at least twice the threshold.
-
-### Always allowed
-
-- Commands that already start with the offload command, `loadgate`, or
-  `ssh`.
-- Commands carrying the local override (below).
-- Everything, when the hook fails, times out, or cannot read its ledger.
-  The gate fails open and stays silent. A broken gate must never block
-  work.
-
-### Deny message
-
-One line, returned as `permissionDecisionReason`, for example:
-
-```
-loadgate: `dotnet test` used 8 cores for 11 min in its heaviest of 2 recorded runs and this machine is busy (load 31, limit 24). Rerun as: vapula run -- dotnet test tests/Sundering.CoreTests --filter ... (must run here? prefix with LOADGATE=local)
-```
-
-The evidence is the kept run that used the most CPU, since the class is
-decided by the high percentile and the latest run may have been a quick
-filtered one.
-
-The message contains the full rewritten command so the agent can copy it.
-A plain single command is rewritten by putting the offload command in
-front. Anything else (a chain, a pipe, a loop, a leading `NAME=value`) is
-rewritten as `OFFLOAD sh -c '<command>'`, because a prefix would only
-reach the first part of it. A command of several lines cannot be shown on
-one line; the message then says `Rerun it through: OFFLOAD sh -c '<the
-command>'`. With no offload command configured, `loadgate capped --` takes
-its place.
-
-The gate denies and explains; it does not silently rewrite the command to
-run remotely (owner decision). A silent rewrite would surprise an agent
-whose test needs the local display or GPU.
-
-Hook output shape (Claude Code hooks reference): JSON on stdout, exit 0,
-
-```json
-{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "..."}}
-```
-
-The model receives the reason as the tool result, marked as an error,
-with a fixed prefix: `PreToolUse:Bash hook error: <reason>`. The command
-does not run. The deny holds in `--dangerously-skip-permissions` sessions
-(confirmed by the spike). In the spike a model that had been told to make
-one call and stop did not rerun the suggested command, saying the
-instruction came from a hook and not from the user. Given an ordinary task
-("run tools/burn 2 1 and tell me what it printed"), the same model read
-the deny, reran through the suggested command, and reported the output
-(gate trial, 2026-11-13).
-
-A command is looked up by each of its non-exempt segment signatures and,
-when it has several, by the whole chain; the worst class found decides.
-Denies, overrides and advisories are appended to `gate.log` in the state
-directory.
-
-### Local override
-
-A command that begins with `LOADGATE=local ` is allowed and logged. It is
-for work that cannot leave the machine: anything needing the display, the
-local GPU, a local device, or local-only services. The override is an
-ordinary environment assignment, so the command still runs unchanged.
-
-If the offload command reports that no host is available (see exit codes in
-the Vapula spec), the agent's fallback is `loadgate capped -- CMD`.
+Load-based deny and advisory decisions (`load_threshold`, `/proc/loadavg`,
+`gate.log`) were never switched on and were removed in favor of `[offload]
+mode = "refuse"` (servers first). `loadgate hook pre` now only rewrites shell
+commands under `loadgate metered` for harnesses without a shell prefix
+(Codex, Antigravity, OpenCode); `--record-only` is accepted and ignored so
+existing hooks keep working.
 
 ### Cost budget
 
