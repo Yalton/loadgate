@@ -122,8 +122,8 @@ Usage: loadgate install [--apply [--harness NAME] [--record-only] [--settings FI
   --apply          Make the changes: create the loadgate-shell link and merge
                    the hooks and the shell prefix into the settings file. The
                    old file is kept beside it as a backup. Safe to repeat.
-  --harness NAME   With --apply: claude (default), codex, gemini, antigravity
-                   or opencode. Each has its own file; see the README
+  --harness NAME   With --apply: claude (default), codex, antigravity or
+                   opencode. Each has its own file; see the README
   --record-only    With --apply: measure commands but never deny (leaves out,
                    or removes, the PreToolUse hook)
   --settings FILE  With --apply: the file to change (default: the harness's
@@ -192,7 +192,6 @@ pub fn harness_file(harness: Harness, home: &Path) -> PathBuf {
     match harness {
         Harness::Claude => home.join(".claude/settings.json"),
         Harness::Codex => home.join(".codex/hooks.json"),
-        Harness::Gemini => home.join(".gemini/settings.json"),
         Harness::Antigravity => home.join(".gemini/config/hooks.json"),
         Harness::OpenCode => home.join(".config/opencode/plugin/loadgate.ts"),
     }
@@ -232,7 +231,6 @@ pub fn merged_for(harness: Harness, existing: &str, exe: &Path, record_only: boo
     // (before event, after event, matcher, timeout)
     let (before, after, matcher, timeout) = match harness {
         Harness::Codex => ("PreToolUse", "PostToolUse", "Bash", 5),
-        Harness::Gemini => ("BeforeTool", "AfterTool", "run_shell_command", 5000), // milliseconds
         _ => ("PreToolUse", "PostToolUse", "run_command", 5),
     };
     let entry = |command: &str| json!({ "matcher": matcher, "hooks": [{ "type": "command", "command": command, "timeout": timeout }] });
@@ -258,7 +256,6 @@ fn harness_note(harness: Harness) -> &'static str {
     match harness {
         Harness::Claude => "New Claude Code sessions pick this up. Check with `loadgate ledger` after one has run a command.",
         Harness::Codex => "Codex skips new hooks until you trust them: start Codex, run /hooks, and approve the two loadgate hooks.",
-        Harness::Gemini => "New Gemini CLI sessions pick this up.",
         Harness::Antigravity => "New Antigravity sessions pick this up.",
         Harness::OpenCode => "OpenCode loads the plugin when it next starts (restart `opencode serve` if it runs as a service).",
     }
@@ -331,7 +328,7 @@ pub fn command(args: &[String]) -> u8 {
             "--harness" => match rest.next().and_then(|name| Harness::parse(name)) {
                 Some(named) => harness = named,
                 None => {
-                    eprintln!("loadgate install: --harness needs claude, codex, gemini, antigravity or opencode
+                    eprintln!("loadgate install: --harness needs claude, codex, antigravity or opencode
 
 {USAGE}");
                     return 2;
@@ -506,17 +503,6 @@ mod tests {
     }
 
     #[test]
-    fn install_gemini_uses_its_event_names_and_milliseconds() {
-        let value = harness_value(Harness::Gemini, r#"{"theme":"x"}"#, false);
-        assert_eq!(value["theme"], "x");
-        let before = &value["hooks"]["BeforeTool"][0];
-        assert_eq!(before["matcher"], "run_shell_command");
-        assert_eq!(before["hooks"][0]["command"], format!("{EXE} hook pre --harness gemini --meter"));
-        assert_eq!(before["hooks"][0]["timeout"], 5000);
-        assert_eq!(value["hooks"]["AfterTool"][0]["hooks"][0]["command"], format!("{EXE} hook post"));
-    }
-
-    #[test]
     fn install_antigravity_writes_one_named_group() {
         let existing = r#"{"vapula":{"Stop":[{"hooks":[{"type":"command","command":"x"}]}]}}"#;
         let value = harness_value(Harness::Antigravity, existing, true);
@@ -543,7 +529,6 @@ mod tests {
         let home = Path::new("/home/u");
         assert_eq!(harness_file(Harness::Claude, home), Path::new("/home/u/.claude/settings.json"));
         assert_eq!(harness_file(Harness::Codex, home), Path::new("/home/u/.codex/hooks.json"));
-        assert_eq!(harness_file(Harness::Gemini, home), Path::new("/home/u/.gemini/settings.json"));
         assert_eq!(harness_file(Harness::Antigravity, home), Path::new("/home/u/.gemini/config/hooks.json"));
         assert_eq!(harness_file(Harness::OpenCode, home), Path::new("/home/u/.config/opencode/plugin/loadgate.ts"));
     }

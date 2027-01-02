@@ -3,7 +3,7 @@
 Status: design, written 2026-11-13. Implementation has started; the
 README says what works.
 
-Companion spec: `/data/fast/Projects/Tech/ProgramsBots/Vapula/docs/compute-offload.md`
+Companion spec: `docs/compute-offload.md` in the Vapula repository
 describes the remote side (`vapula run`, the router, the runner daemon).
 loadgate is the local side only.
 
@@ -734,7 +734,7 @@ The `[builds]` table switches it on (`memory_max_gb` set). Then:
   while it lives. The ledger keeps the larger of the two per run and shows
   the largest of the kept runs as `PEAK MEM`.
 - **Every harness.** Claude Code reaches the meter through its shell prefix
-  (`loadgate shell`). Codex, OpenCode, Gemini CLI and Antigravity reach it
+  (`loadgate shell`). Codex, OpenCode and Antigravity reach it
   through `loadgate metered`, which their before-tool hooks rewrite
   commands into; that rewrite runs in record-only mode too, so no deny hook
   has to be on.
@@ -1068,7 +1068,7 @@ its token, or know its hosts.
 ## Other harnesses
 
 Researched 2026-11-13 on this machine: Codex CLI 0.167.2, OpenCode 2.2.7,
-Antigravity CLI 1.5.8 (`agy`), Gemini CLI 0.64.0. All four can run a
+Antigravity CLI 1.5.8 (`agy`). All three can run a
 program before each shell command, deny it with a reason the model reads,
 and replace the command text. None has a shell-prefix setting like Claude
 Code's, so the meter works differently: the before-hook rewrites the
@@ -1079,15 +1079,15 @@ wrapper does. The gate decision, ledger, seeds and messages are shared.
 `loadgate hook pre --harness NAME --meter [--record-only]` reads the
 harness's event and prints its answer in that harness's format:
 
-| | Codex | Gemini CLI | Antigravity | OpenCode |
-|---|---|---|---|---|
-| Registered in | `~/.codex/hooks.json` | `~/.gemini/settings.json` | `~/.gemini/config/hooks.json` | `~/.config/opencode/plugin/loadgate.ts` |
-| Before / after | `PreToolUse` / `PostToolUse` | `BeforeTool` / `AfterTool` | `PreToolUse` / `PostToolUse` | `tool.hook("execute.before" / "execute.after")` |
-| Matcher | `Bash` | `run_shell_command` | `run_command` | tool `shell` (or `bash`) |
-| Command in input | `tool_input.command` | `tool_input.command` | `toolCall.args.CommandLine` | `event.input.command` |
-| Deny | Claude's `permissionDecision: deny` | `{"decision":"deny","reason"}` | `{"decision":"deny","reason"}` | plugin throws an `Error` |
-| Rewrite | `permissionDecision: allow` + `updatedInput.command` | `hookSpecificOutput.tool_input.command` | `{"decision":"allow","overwrite":{"CommandLine"}}` | plugin assigns `event.input.command` |
-| Advisory | `additionalContext` | not sent | not sent | not sent |
+| | Codex | Antigravity | OpenCode |
+|---|---|---|---|
+| Registered in | `~/.codex/hooks.json` | `~/.gemini/config/hooks.json` | `~/.config/opencode/plugin/loadgate.ts` |
+| Before / after | `PreToolUse` / `PostToolUse` | `PreToolUse` / `PostToolUse` | `tool.hook("execute.before" / "execute.after")` |
+| Matcher | `Bash` | `run_command` | tool `shell` (or `bash`) |
+| Command in input | `tool_input.command` | `toolCall.args.CommandLine` | `event.input.command` |
+| Deny | Claude's `permissionDecision: deny` | `{"decision":"deny","reason"}` | plugin throws an `Error` |
+| Rewrite | `permissionDecision: allow` + `updatedInput.command` | `{"decision":"allow","overwrite":{"CommandLine"}}` | plugin assigns `event.input.command` |
+| Advisory | `additionalContext` | not sent | not sent |
 
 The OpenCode plugin is a thin shim: it sends `loadgate hook pre --harness
 opencode` an event in Claude's shape and applies the reply.
@@ -1095,7 +1095,7 @@ opencode` an event in Claude's shape and applies the reply.
 In record-only mode the before-hook stays registered, since it is what
 meters; it is passed `--record-only` and never denies. A command that
 already starts with `loadgate` is not wrapped again. `loadgate metered`
-runs the command with `$SHELL`; for Gemini CLI and Antigravity, which use
+runs the command with `$SHELL`; for Antigravity, which uses
 bash, the rewrite adds `--shell /bin/bash`.
 
 Known limits and open points:
@@ -1129,9 +1129,6 @@ command and a seeded `cargo test` under load:
 - Antigravity CLI 1.5.8 (`agy -p`): metered; the agent is told "A pre-tool
   hook changed the arguments of this tool call"; denied as `tool call
   denied by pre-tool hook: <reason>`.
-- Gemini CLI 0.64.0: not tested. The CLI refuses to start on this account
-  ("no longer supported ... migrate to the Antigravity suite"), so the
-  adapter is unit-tested against the documented format only.
 
 Does the "allow" that carries the rewrite weaken the harness's own
 protections? Checked 2026-11-13 by running each harness headless with its
@@ -1220,5 +1217,4 @@ command; stop the burner and see the same command allowed.
 
 ## Repository
 
-`/data/fast/Projects/Tech/AI/loadgate`, a git repository with a beads
-workspace (epic lg-dr6).
+A git repository with a beads workspace (epic lg-dr6).
