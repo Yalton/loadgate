@@ -1,15 +1,13 @@
 // loadgate adapter for OpenCode. Installed by `loadgate install --harness
 // opencode --apply` into ~/.config/opencode/plugin/loadgate.ts.
 //
-// Before each shell command it asks `loadgate hook pre`: a deny becomes a
-// failed tool call whose text the model reads, and an allowed command is
-// rewritten to run under `loadgate metered`, which records its CPU use.
+// Before each shell command it asks `loadgate hook pre` to rewrite the
+// command under `loadgate metered`, which records its CPU use.
 // Any failure here lets the command run unchanged.
 import { Plugin } from "@opencode/plugin"
 import { execFile, execFileSync } from "node:child_process"
 
 const LOADGATE = "__LOADGATE__"
-const RECORD_ONLY = __RECORD_ONLY__
 const SHELL_TOOLS = new Set(["shell", "bash"])
 
 export default Plugin.define({
@@ -22,7 +20,6 @@ export default Plugin.define({
       let reply: any
       try {
         const args = ["hook", "pre", "--harness", "opencode", "--meter"]
-        if (RECORD_ONLY) args.push("--record-only")
         const out = execFileSync(LOADGATE, args, {
           input: JSON.stringify({
             session_id: event.sessionID,
@@ -38,7 +35,6 @@ export default Plugin.define({
       } catch {
         return
       }
-      if (reply?.decision === "deny") throw new Error(String(reply.reason))
       const rewritten = reply?.hookSpecificOutput?.tool_input?.command
       if (typeof rewritten === "string") event.input.command = rewritten
     })

@@ -73,9 +73,9 @@ impl Analysis {
         }
     }
 
-    /// Set when every non-trivial segment is exempt, so the gate must allow
-    /// the command whatever the ledger says. The reason is the first
+    /// Set when every non-trivial segment is exempt. The reason is the first
     /// segment's.
+    #[cfg(test)]
     pub fn always_allowed(&self) -> Option<Exempt> {
         if self.segments.iter().all(|segment| segment.exempt.is_some()) {
             self.segments.first().and_then(|segment| segment.exempt)
