@@ -1,7 +1,7 @@
 //! Whether one check command could run on another host: its words, what it
 //! costs and the files it needs.
 
-use super::costs::Costs;
+use super::costs::{is_suite, Costs};
 use crate::config::{Config, Offload, Reason};
 use crate::ledger;
 use crate::seed::{Rules, Source};
@@ -37,7 +37,9 @@ pub fn tree_top(dir: &Path) -> Option<&Path> {
 /// repository's. `argv` is None when its words are not known.
 pub fn is_listed(signature: &str, argv: Option<&[String]>, settings: &Offload, rules: &Rules) -> bool {
     let with_reason = settings.reasons.iter().flat_map(|reason| &reason.commands);
-    settings.commands.iter().chain(with_reason).chain(&rules.travel.commands).any(|listed| is_kind(signature, argv, listed))
+    let heavy = settings.heavy.iter().map(|entry| entry.strip_suffix(" *").unwrap_or(entry));
+    let others = settings.commands.iter().chain(with_reason).chain(&rules.travel.commands);
+    others.map(String::as_str).chain(heavy).any(|listed| is_kind(signature, argv, listed))
 }
 
 /// Whether a command is of the kind `listed`, a signature with the options it
@@ -153,15 +155,28 @@ impl Work<'_> {
         })
     }
 
+    /// The words after the program that does the work: after `pytest` in `uv
+    /// run pytest -q`.
+    fn args(&self) -> &[String] {
+        let program = self.signature.split(' ').next().unwrap_or_default();
+        let named = |word: &String| word.rsplit('/').next() == Some(program);
+        let at = self.argv.iter().position(named).or_else(|| self.argv.iter().position(|word| word != "env" && !word.contains('=')));
+        at.map_or(&[], |at| &self.argv[at + 1..])
+    }
+
     /// Why the command is expected to cost at least `min_cpu_seconds`, or
     /// why not. Only runs of the very same words tell: a kind such as `cargo
     /// test` holds single tests and whole suites. Words never run before are
     /// taken for heavy on the repository's own list only; the compiled-in one
-    /// would send small filtered tests.
+    /// would send small filtered tests. The user's list (`offload.heavy`) goes
+    /// before any measurement, and a repository's light list before that.
     pub fn expected_heavy(&self, context: &Context) -> Result<String, String> {
         let listed = self.rules.classify(self.signature, None, context.config);
         if listed == Some((ledger::Class::Light, Source::Repository)) {
             return Err("listed as light".to_string());
+        }
+        if context.config.offload.heavy.iter().any(|entry| is_suite(entry, self.signature, self.args(), self.dir)) {
+            return Ok("the settings list it as heavy".to_string());
         }
         match context.costs.median(&self.root(), &quote(&self.remote_words(&context.config.offload))) {
             Some((median, runs)) => {

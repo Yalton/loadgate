@@ -103,7 +103,10 @@ impl Start<'_> {
         }
         let config = Config::load().ok().filter(|config| config.offload.record)?;
         let dir = std::env::current_dir().ok()?;
-        let top = tree_top(&dir)?.to_path_buf();
+        let tree = tree_top(&dir).map(Path::to_path_buf);
+        let in_tree = tree.is_some();
+        // Outside a tree only the user's own list of heavy jobs counts.
+        let top = tree.or_else(|| (config.offload.refuse && !config.offload.heavy.is_empty()).then(|| dir.clone()))?;
         let args: Vec<String> = self.args.iter().map(|word| word.to_str().map(str::to_string)).collect::<Option<_>>()?;
         let name = self.name.to_str()?;
         let base = name.rsplit('/').next()?;
@@ -122,6 +125,7 @@ impl Start<'_> {
             whole: words,
             dir,
             top,
+            in_tree,
             rules,
             config,
         })
@@ -174,6 +178,8 @@ pub struct Check {
     whole: Vec<String>,
     pub dir: PathBuf,
     pub top: PathBuf,
+    /// Whether `top` is a git working tree.
+    pub in_tree: bool,
     pub rules: Rules,
     pub config: Config,
 }

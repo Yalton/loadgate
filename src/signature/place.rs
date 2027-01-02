@@ -2,7 +2,27 @@
 //! when it cannot.
 
 use super::tokens::{tokenize, Token, Word};
-use super::{analyze_segment, drop_wrapper, is_assignment, program_name, Options, SegmentResult, KEYWORD_PREFIXES};
+use super::{analyze_segment, drop_options, drop_wrapper, is_assignment, program_name, Options, SegmentResult, KEYWORD_PREFIXES};
+
+/// The words of the tool that `uv run`, `npx` and their like start; None when
+/// they do something else. `rest`: the words after the runner.
+pub fn behind_runner<'a, 'b>(runner: &str, rest: &'a [&'b Word]) -> Option<&'a [&'b Word]> {
+    let (first, takes_value): (Option<&str>, &[&str]) = match runner {
+        "uv" | "poetry" => (
+            Some("run"),
+            &["--with", "--python", "-p", "--project", "--directory", "--extra", "--group", "--with-requirements", "--env-file", "--package"],
+        ),
+        "npm" | "pnpm" => (Some("exec"), &["-p", "--package", "-w", "--workspace"]),
+        _ => (None, &["-p", "--package", "-w", "--workspace", "--from", "--with", "--python"]),
+    };
+    let mut rest = match first {
+        Some(word) if rest.first().is_some_and(|given| given.text == word) => &rest[1..],
+        Some(_) => return None,
+        None => rest,
+    };
+    drop_options(&mut rest, takes_value);
+    (!rest.is_empty()).then_some(rest)
+}
 
 /// One segment that is a plain program call: every word is known without a
 /// shell, so the same words can be run somewhere else, and a prefix put at

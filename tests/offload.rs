@@ -84,6 +84,7 @@ impl Pool {
             .env("LOADGATE_STATE_DIR", &self.0)
             .env("XDG_CONFIG_HOME", self.0.join("config"))
             .env("SHELL", "/bin/sh")
+            .env("HOME", &self.0)
             .env_remove("LOADGATE_CONFIG")
             .env_remove("LOADGATE_OFFLOAD")
             .env_remove("LOADGATE_HERE")
@@ -183,6 +184,68 @@ fn a_reason_of_the_settings_lets_it_run_here_and_is_logged() {
         assert!(pool.last()["reason"].as_str().unwrap().starts_with(reason), "{command}: {}", pool.last());
     }
     assert!(pool.run("cargo build").1.contains("cargo build"), "not a check");
+}
+
+#[test]
+fn a_suite_the_settings_list_is_refused_at_its_first_start_and_a_single_test_runs() {
+    let pool = Pool::new("suites", "mode = \"refuse\"\nheavy = [\"cargo test\", \"pytest\", \"shoot *\"]");
+    std::fs::write(pool.0.join("app/.loadgate.toml"), "").unwrap();
+    assert!(pool.refused("cargo test --all").contains("pool run -- cargo test --all\n"));
+    pool.runs("cargo test one_name");
+    // Its cost before does not count: one cheap run with a named reason.
+    pool.runs("LOADGATE_HERE=missing cargo test");
+    pool.refused("cargo test");
+    assert!(pool.refused("cd .. && cargo test").contains("in no git working tree"));
+}
+
+/// A user's startup files often put a directory in front of the PATH again.
+#[test]
+fn a_new_shell_keeps_the_stand_ins_and_the_users_startup_files() {
+    let pool = Pool::new("shells", "mode = \"refuse\"\nheavy = [\"cargo test\", \"pytest\"]");
+    std::fs::write(pool.0.join("app/.loadgate.toml"), "").unwrap();
+    let first = format!("PATH={}:$PATH; export MODE=mine\n", pool.0.join("bin").display());
+    for file in [".zshenv", ".zprofile", ".bash_profile"] {
+        std::fs::write(pool.0.join(file), &first).unwrap();
+    }
+    for shell in ["bash -c", "bash -lc", "zsh -c", "zsh -lc"] {
+        if Command::new(shell.split(' ').next().unwrap()).arg("--version").output().is_err() {
+            continue;
+        }
+        pool.refused(&format!("{shell} 'cargo test'"));
+        pool.refused(&format!("{shell} '{shell} \"cargo test --all\"'"));
+        // Another name for each shell: here a second run of the same words is heavy.
+        let single = pool.runs(&format!("{shell} 'cargo test {}'", shell.replace(' ', "_")));
+        assert!(single.contains("mode=mine") || shell == "bash -c", "{shell} did not read the user's file: {single}");
+    }
+    // A virtual environment goes before the stand-ins too.
+    std::fs::write(pool.0.join("app/.venv/bin/activate"), "PATH=$PWD/.venv/bin:$PATH\n").unwrap();
+    pool.refused(". .venv/bin/activate && pytest -q");
+    pool.runs(". .venv/bin/activate && pytest -q one.py");
+}
+
+/// Programs that fetch or choose the tool they run.
+#[test]
+fn a_suite_behind_a_runner_is_refused() {
+    let pool = Pool::new("runners", "mode = \"refuse\"\nheavy = [\"pytest\", \"tsc *\"]");
+    std::fs::write(pool.0.join("app/.loadgate.toml"), "").unwrap();
+    for command in ["uv run pytest", "uv run --extra dev pytest -q", "uv run python -m pytest", "uvx pytest", "npx tsc --noEmit", "npx --yes tsc -b", "npm exec -- tsc", "pnpm exec tsc"] {
+        pool.refused(&format!("'{BINARY}' offload run -- {command}"));
+    }
+}
+
+#[test]
+fn heavy_jobs_with_a_named_reason_run_one_at_a_time() {
+    let pool = Pool::new("turns", "mode = \"refuse\"\nheavy = [\"cargo test\"]");
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| pool.runs("SLEEP=2 LOADGATE_HERE=missing cargo test"));
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        let single = std::time::Instant::now();
+        pool.run("LOADGATE_HERE=missing cargo fmt");
+        assert!(single.elapsed().as_secs_f64() < 1.0, "only heavy jobs wait");
+        let second = pool.runs("LOADGATE_HERE=missing cargo test --all");
+        assert!(second.contains("waiting for another heavy job"), "{second}");
+        assert!(!first.join().unwrap().contains("waiting for another"));
+    });
 }
 
 #[test]

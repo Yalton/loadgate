@@ -7,6 +7,7 @@ use super::run::Check;
 use crate::config::{Config, Offload, Reason, HERE_VARIABLE};
 use crate::ledger;
 use crate::slices::{builds, presence, reserve::quote};
+use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
 /// What is to become of one listed command, and why.
@@ -15,16 +16,17 @@ pub enum Decision {
     /// It belongs on a server. `instead`: the command that runs it there,
     /// or what is missing for that.
     Server { why: String, instead: Result<String, String> },
-    Here { why: String, waits_for_game: bool, note: Option<String> },
+    /// `alone`: a heavy job the agent named a reason for, one at a time.
+    Here { why: String, waits_for_game: bool, alone: bool, note: Option<String> },
 }
 
 impl Decision {
     fn here(why: String) -> Decision {
-        Decision::Here { why, waits_for_game: false, note: None }
+        Decision::Here { why, waits_for_game: false, alone: false, note: None }
     }
 
-    fn with(reason: &Reason, how: &str) -> Decision {
-        Decision::Here { why: format!("{how} {}: {}", reason.name, reason.text), waits_for_game: reason.waits_for_game, note: None }
+    fn with(reason: &Reason, how: &str, alone: bool) -> Decision {
+        Decision::Here { why: format!("{how} {}: {}", reason.name, reason.text), waits_for_game: reason.waits_for_game, alone, note: None }
     }
 
     pub fn why(&self) -> &str {
@@ -47,13 +49,14 @@ fn named(settings: &Offload) -> Option<&Reason> {
 pub fn decide(check: &Check) -> Decision {
     let settings = &check.config.offload;
     let (work, day) = (check.work(), today());
+    let heavy = work.expected_heavy(&Context { config: &check.config, costs: &Costs::load() });
     if let Some(reason) = named(settings).filter(|reason| reason.holds(&day)) {
-        return Decision::with(reason, "named");
+        return Decision::with(reason, "named", heavy.is_ok());
     }
     if let Some(reason) = work.reason(settings).filter(|reason| reason.holds(&day)) {
-        return Decision::with(reason, "found");
+        return Decision::with(reason, "found", false);
     }
-    let why = match work.expected_heavy(&Context { config: &check.config, costs: &Costs::load() }) {
+    let why = match heavy {
         Ok(why) => why,
         Err(light) => return Decision::here(light),
     };
@@ -61,13 +64,16 @@ pub fn decide(check: &Check) -> Decision {
     if std::env::var_os("GIT_EXEC_PATH").is_some() {
         return Decision::here("started by a git hook".to_string());
     }
+    if !check.in_tree {
+        return Decision::Server { why, instead: Err("this directory is in no git working tree, and a server gets its files from one".to_string()) };
+    }
     if !check.top.join(&settings.marker).is_file() {
         let missing = format!("this project has no {}, the file that lets a server run its checks", settings.marker);
         return match &settings.marker_needed_from {
             Some(from) if *from <= day => Decision::Server { why, instead: Err(format!("{missing}. Add it first")) },
             from => {
                 let end = from.as_ref().map_or(String::new(), |from| format!(" From {from} on this command is refused here."));
-                Decision::Here { why: missing.clone(), waits_for_game: false, note: Some(format!("loadgate: {missing}.{end}")) }
+                Decision::Here { why: missing.clone(), waits_for_game: false, alone: false, note: Some(format!("loadgate: {missing}.{end}")) }
             }
         };
     }
@@ -139,13 +145,42 @@ fn refusal(settings: &Offload, why: &str, instead: &Result<String, String>) -> S
 pub fn stops(check: &Check, decision: &Decision) -> Option<String> {
     match decision {
         Decision::Server { why, instead } => Some(refusal(&check.config.offload, why, instead)),
-        Decision::Here { note, waits_for_game, why } => {
+        Decision::Here { note, waits_for_game, alone, why } => {
             if let Some(note) = note {
                 eprintln!("{note}");
             }
-            if *waits_for_game { wait_for_game(&check.config, why).err() } else { None }
+            let game = if *waits_for_game { wait_for_game(&check.config, why) } else { Ok(()) };
+            game.and_then(|()| if *alone { wait_for_turn(&check.config.offload) } else { Ok(()) }).err()
         }
     }
+}
+
+/// Wait until no other heavy job with a named reason runs here. The turn is
+/// this process's until it ends: the lock is not passed on to the job.
+fn wait_for_turn(settings: &Offload) -> Result<(), String> {
+    let Some(dir) = ledger::state_dir() else { return Ok(()) };
+    let Ok(file) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("here.lock")) else { return Ok(()) };
+    let clock = Instant::now();
+    let mut told = false;
+    // SAFETY: flock on a file descriptor this function owns.
+    while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::WouldBlock {
+            break;
+        }
+        if clock.elapsed().as_secs_f64() >= settings.game_wait_seconds {
+            return Err(format!(
+                "loadgate: not started: another heavy job with a named reason still runs on this machine after {:.0} s, and only one may. Do other work first and start it again later; do not try in a loop.",
+                settings.game_wait_seconds
+            ));
+        }
+        if !told {
+            eprintln!("loadgate: waiting for another heavy job on this machine to end; only one with a named reason runs at a time.");
+            told = true;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    std::mem::forget(file);
+    Ok(())
 }
 
 fn wait_for_game(config: &Config, why: &str) -> Result<(), String> {

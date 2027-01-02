@@ -284,10 +284,10 @@ fn drop_wrapper(words: &mut &[&Word]) -> bool {
                 rest = &rest[1..]; // the CPU mask
             }
         }
-        "uv" | "poetry" if rest.first().is_some_and(|word| word.text == "run") => {
-            rest = &rest[1..];
-            drop_options(&mut rest, &["--with", "--python", "-p", "--project", "--directory"]);
-        }
+        "uv" | "poetry" | "npx" | "uvx" | "bunx" | "npm" | "pnpm" => match place::behind_runner(&first, rest) {
+            Some(tool) => rest = tool,
+            None => return false,
+        },
         keyword if words[0].plain && KEYWORD_PREFIXES.contains(&keyword) => {}
         // `python -m pytest ...` is the module's work, not the interpreter's.
         "python" | "python3" if rest.first().is_some_and(|word| word.text == "-m") && rest.len() >= 2 => {

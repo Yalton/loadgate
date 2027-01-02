@@ -888,12 +888,23 @@ it starts, with its final words:
   user's terminals, services and CI do not have that PATH. A stand-in started
   outside a running agent command (a build tool kept its path) is the real
   program at once.
+- **New shells.** A user's startup files often put a directory in front of
+  the PATH again, before the stand-ins. Shells that an agent's command starts
+  therefore read loadgate's files in the state directory (`shells/`, through
+  `ZDOTDIR` and `BASH_ENV`). These read the user's files first and then put
+  the stand-ins in front. The user's files are not changed, and a shell
+  outside a running agent command gets its own settings back.
 - **In front.** A listed program that the command text calls by its path
   (`.venv/bin/pytest`) gets `loadgate offload run -- ` in front of it, and
   so does a Python interpreter running a listed module
   (`python3 -m unittest`), by path or by name. There is no stand-in for
   `python3`: a build tool that follows the link to its end would take
-  loadgate for the interpreter. One called inside a script is not seen.
+  loadgate for the interpreter. One called inside a script or in `$(...)` is
+  not seen; the limits of the builds slice still hold for it. In
+  a command that changes the PATH itself, for example by activating a virtual
+  environment, programs called by name are treated the same way.
+- **Runners.** `uv run`, `uvx`, `npx`, `npm exec` and their like count as the
+  tool they run. Name them in `stand_ins` to see them in scripts as well.
 
 A program that is not a listed check, or not in a git working tree, is replaced by the real program at once: the next one of that
 name in PATH. The same happens after any error on the way. When loadgate is
@@ -906,25 +917,33 @@ The cost is about 3 ms per start of such a program and under 1 ms per command.
 The first line that fits decides:
 
 1. The agent named a reason of the settings, and it still holds:
-   `LOADGATE_HERE=display cargo test`. It runs here.
+   `LOADGATE_HERE=display cargo test`. It runs here. Of the heavy ones only
+   one runs at a time; the next waits for up to `game_wait_seconds`.
 2. The command has such a reason by itself: it is one of the reason's
    `commands`, or has one of its `words`. It runs here.
-3. It is not expected to take `min_cpu_seconds`. That is the median of the
+3. It is not expected to be heavy. An entry of `heavy` in the settings
+   makes a whole suite heavy from its first start and whatever it cost
+   before: `cargo test`, not `cargo test one_name`; with ` *` at its end it
+   does so for any words (`blender *`). A kind on the repository's `light` list
+   is never heavy. For the rest `min_cpu_seconds` decides against the median of the
    last five runs with the same words in this repository. Runs of the same
    kind do not count, since `cargo test` is a single test as well as a whole
    suite. Words that never ran here run here once, unless the repository's
    `heavy` list names their kind; the compiled-in list does not count.
 4. A git hook started it: it runs here, so that a commit or a push does not
    fail for where its checks run.
-5. The repository has no `marker` file, so no server knows how to run it. It
+5. It is heavy and not in a git working tree: it is refused, since a server
+   gets its files from one. Without a `heavy` list nothing outside a tree is
+   looked at.
+6. The repository has no `marker` file, so no server knows how to run it. It
    runs here with a line that names the missing file, and is refused from the
    day in `marker_needed_from`.
-6. Something ties it to this machine: a word of `never_words` (options that
+7. Something ties it to this machine: a word of `never_words` (options that
    write files wanted here or change sources), a path out of the working tree,
    a file git ignores, a variable of the agent's command with such a path or a
    name that looks like a secret, or an untracked file that looks like one
    (`secret_files`). It runs here while a reason with `for_files` holds.
-7. It is refused with exit code 75.
+8. It is refused with exit code 75.
 
 The refusal says why the command is heavy, gives the exact command for a
 server with its directory and variables, says to wait or to stop but never to
@@ -1030,6 +1049,7 @@ mode           = "off"           # or "record", or "refuse"
 # marker         = "pool.toml"   # a repository with this file can run on a server; needed
 # marker_needed_from = "2027-01-31"  # from this day one without it is refused; unset: never
 min_cpu_seconds = 120
+heavy          = []              # heavy from the first start: ["cargo test", "blender *"]
 game_wait_seconds = 600          # how long a job that needs the screen waits for a game to end
 stand_ins      = []              # program names to watch in scripts too: ["cargo", "flock", "pytest"]
 commands       = ["cargo test", "cargo fmt --check", "pytest", "..."]     # these lists: defaults in config.rs

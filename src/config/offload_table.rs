@@ -51,6 +51,10 @@ pub struct Offload {
     pub program_directories: Vec<String>,
     /// CPU seconds a command must be expected to take.
     pub min_cpu_seconds: f64,
+    /// Commands taken for heavy whatever they cost before, as signatures: as
+    /// a whole suite (`pytest`, not `pytest a.py`), or with any words when
+    /// the entry ends in ` *` (`blender *`).
+    pub heavy: Vec<String>,
     /// Programs that are looked at wherever an agent's command starts them
     /// by name, scripts included: links with these names to loadgate go in
     /// front of the command's PATH. Empty: none.
@@ -159,6 +163,7 @@ impl Default for Offload {
             local_variables: words(OFFLOAD_LOCAL_VARIABLES),
             program_directories: words(OFFLOAD_PROGRAM_DIRECTORIES),
             min_cpu_seconds: 120.0,
+            heavy: Vec::new(),
             stand_ins: Vec::new(),
         }
     }
@@ -179,6 +184,7 @@ pub struct RawOffload {
     local_variables: Option<Vec<String>>,
     program_directories: Option<Vec<String>>,
     min_cpu_seconds: Option<f64>,
+    heavy: Option<Vec<String>>,
     stand_ins: Option<Vec<String>>,
 }
 
@@ -231,6 +237,7 @@ impl RawOffload {
             local_variables: self.local_variables.unwrap_or(defaults.local_variables),
             program_directories: self.program_directories.unwrap_or(defaults.program_directories),
             min_cpu_seconds: within("min_cpu_seconds", self.min_cpu_seconds, defaults.min_cpu_seconds, 0.0, 86400.0)?,
+            heavy: self.heavy.unwrap_or_default(),
             stand_ins,
         })
     }
