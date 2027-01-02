@@ -28,6 +28,5 @@ the section.
 
 | Flag | Concept | Purpose | Expires | Bead |
 |---|---|---|---|---|
-| `offload` | gate | Record which heavy checks belong on a server (offload.mode = record), or refuse them here and name the command that runs them there (mode = refuse). Off by default. | 2027-01-12 | lg-4uj |
 | `deny-heavy-commands` | gate | Refuse heavy commands while the machine is loaded (loadgate hook pre without --record-only). Installed record-only. | 2027-01-12 | lg-h8l |
 <!-- arc:end -->
