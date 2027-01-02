@@ -1,7 +1,7 @@
 //! Whether one check command could run on another host: its words, what it
 //! costs and the files it needs.
 
-use super::costs::Costs;
+use super::costs::{is_suite, Costs};
 use crate::config::{Config, Offload, Reason};
 use crate::ledger;
 use crate::seed::{Rules, Source};
@@ -157,11 +157,17 @@ impl Work<'_> {
     /// why not. Only runs of the very same words tell: a kind such as `cargo
     /// test` holds single tests and whole suites. Words never run before are
     /// taken for heavy on the repository's own list only; the compiled-in one
-    /// would send small filtered tests.
+    /// would send small filtered tests. The user's list (`offload.heavy`) goes
+    /// before any measurement, and a repository's light list before that.
     pub fn expected_heavy(&self, context: &Context) -> Result<String, String> {
         let listed = self.rules.classify(self.signature, None, context.config);
         if listed == Some((ledger::Class::Light, Source::Repository)) {
             return Err("listed as light".to_string());
+        }
+        let program = self.argv.iter().position(|word| word != "env" && !word.contains('='));
+        let args = program.map_or(&[][..], |at| &self.argv[at + 1..]);
+        if context.config.offload.heavy.iter().any(|entry| is_suite(entry, self.signature, args, self.dir)) {
+            return Ok("the settings list it as heavy".to_string());
         }
         match context.costs.median(&self.root(), &quote(&self.remote_words(&context.config.offload))) {
             Some((median, runs)) => {

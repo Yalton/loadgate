@@ -186,6 +186,33 @@ fn a_reason_of_the_settings_lets_it_run_here_and_is_logged() {
 }
 
 #[test]
+fn a_suite_the_settings_list_is_refused_at_its_first_start_and_a_single_test_runs() {
+    let pool = Pool::new("suites", "mode = \"refuse\"\nheavy = [\"cargo test\", \"shoot *\"]");
+    std::fs::write(pool.0.join("app/.loadgate.toml"), "").unwrap();
+    assert!(pool.refused("cargo test --all").contains("pool run -- cargo test --all\n"));
+    pool.runs("cargo test one_name");
+    // Its cost before does not count: one cheap run with a named reason.
+    pool.runs("LOADGATE_HERE=missing cargo test");
+    pool.refused("cargo test");
+    assert!(pool.refused("cd .. && cargo test").contains("in no git working tree"));
+}
+
+#[test]
+fn heavy_jobs_with_a_named_reason_run_one_at_a_time() {
+    let pool = Pool::new("turns", "mode = \"refuse\"\nheavy = [\"cargo test\"]");
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| pool.runs("SLEEP=2 LOADGATE_HERE=missing cargo test"));
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        let single = std::time::Instant::now();
+        pool.run("LOADGATE_HERE=missing cargo fmt");
+        assert!(single.elapsed().as_secs_f64() < 1.0, "only heavy jobs wait");
+        let second = pool.runs("LOADGATE_HERE=missing cargo test --all");
+        assert!(second.contains("waiting for another heavy job"), "{second}");
+        assert!(!first.join().unwrap().contains("waiting for another"));
+    });
+}
+
+#[test]
 fn a_project_without_the_pool_file_is_refused_from_the_day_on() {
     for (day, refused) in [("2999-01-31", false), ("2020-01-31", true)] {
         let pool = Pool::new(&format!("marker-{day}"), &format!("mode = \"refuse\"\nmarker_needed_from = \"{day}\""));
