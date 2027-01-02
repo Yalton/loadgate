@@ -3,7 +3,7 @@
 Status: design, written 2026-11-13. Implementation has started; the
 README says what works.
 
-Companion spec: `/data/fast/Projects/Tech/ProgramsBots/Vapula/docs/compute-offload.md`
+Companion spec: `docs/compute-offload.md` in the Vapula repository
 describes the remote side (`vapula run`, the router, the runner daemon).
 loadgate is the local side only.
 
@@ -1217,5 +1217,4 @@ command; stop the burner and see the same command allowed.
 
 ## Repository
 
-`/data/fast/Projects/Tech/AI/loadgate`, a git repository with a beads
-workspace (epic lg-dr6).
+A git repository with a beads workspace (epic lg-dr6).

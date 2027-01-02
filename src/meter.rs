@@ -409,7 +409,7 @@ mod tests {
     const PREAMBLE: &str = "source /home/u/.claude/shell-snapshots/snapshot-zsh-1794621324911-l6d5pb.sh 2>/dev/null || true && { \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST; } >/dev/null 2>&1 || true && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true";
 
     fn invocation(quoted: &str) -> String {
-        format!("{PREAMBLE} && eval {quoted} < /dev/null && pwd -P >| /data/fast/state/tmp/claude-87ad-cwd")
+        format!("{PREAMBLE} && eval {quoted} < /dev/null && pwd -P >| /tmp/claude-87ad-cwd")
     }
 
     #[test]
@@ -459,7 +459,7 @@ mod tests {
     fn meter_puts_another_command_in_the_same_place() {
         let changed = with_command(&invocation("'cargo test'"), "it's \"$X\"; done").unwrap();
         assert_eq!(tool_command(&changed).as_deref(), Some("it's \"$X\"; done"));
-        assert!(changed.starts_with(PREAMBLE) && changed.ends_with("< /dev/null && pwd -P >| /data/fast/state/tmp/claude-87ad-cwd"));
+        assert!(changed.starts_with(PREAMBLE) && changed.ends_with("< /dev/null && pwd -P >| /tmp/claude-87ad-cwd"));
         assert_eq!(with_command("loadgate hook pre", "x"), None);
     }
 
