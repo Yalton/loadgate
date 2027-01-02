@@ -22,6 +22,9 @@ pub const KEPT_RUNS: usize = 8;
 pub const FORGET_AFTER_SECONDS: f64 = 30.0 * 24.0 * 3600.0;
 /// `runs.log` is moved to `runs.log.1` once it is larger than this.
 pub const ROTATE_BYTES: u64 = 8 * 1024 * 1024;
+/// How long `hook post` waits between folds of `runs.log` into `ledger.json`.
+pub const FOLD_INTERVAL_SECONDS: f64 = 300.0;
+const PRUNE_INTERVAL_SECONDS: f64 = 24.0 * 3600.0;
 
 /// One measured Bash tool call, as the meter writes it to `runs.log`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -413,6 +416,32 @@ pub fn fold(dir: &Path, now: f64) -> std::io::Result<Ledger> {
         write_ledger(dir, &ledger)?;
     }
     Ok(ledger)
+}
+
+/// Fold `runs.log` into `ledger.json` only when due: missing ledger, log
+/// ready to rotate, or older than `FOLD_INTERVAL_SECONDS` with a newer log
+/// (or over a day old for 30-day pruning). Always drains spooled records.
+pub fn fold_if_due(dir: &Path, now: f64) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(spool_dir(dir)).is_ok() {
+        let _lock = Lock::take(dir, true)?;
+        collect_spool(dir);
+    }
+    let mtime = |meta: &std::fs::Metadata| {
+        meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs_f64())
+    };
+    if let Ok(ledger_meta) = std::fs::metadata(dir.join("ledger.json")) {
+        let log_meta = std::fs::metadata(dir.join("runs.log")).ok();
+        let needs_rotate = log_meta.as_ref().is_some_and(|m| m.len() > ROTATE_BYTES);
+        if let Some(ledger_t) = (!needs_rotate).then(|| mtime(&ledger_meta)).flatten() {
+            let age = now - ledger_t;
+            let log_newer = log_meta.as_ref().and_then(mtime).is_some_and(|t| t >= ledger_t);
+            if (0.0..FOLD_INTERVAL_SECONDS).contains(&age) || (!log_newer && (0.0..PRUNE_INTERVAL_SECONDS).contains(&age)) {
+                return Ok(());
+            }
+        }
+    }
+    fold(dir, now)?;
+    Ok(())
 }
 
 /// Remove every entry with this signature. Returns how many were removed.
