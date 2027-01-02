@@ -70,6 +70,8 @@ fn watched_text(command: &str, cwd: &Path, config: &Config) -> Option<String> {
     let rules = Rules::load(judge::tree_top(cwd));
     let front = format!("{} ", quote(&[program.to_string_lossy().into_owned(), "offload".into(), "run".into(), "--".into()]));
     let mut in_front = false;
+    // A virtual environment puts its programs before the stand-ins.
+    let moved = command.contains("/activate") || command.contains("PATH=");
     // From the last to the first, so the earlier places stay right.
     for call in signature::calls(command, &options).iter().rev() {
         // A program called by its name is left to the stand-ins: only the
@@ -78,7 +80,7 @@ fn watched_text(command: &str, cwd: &Path, config: &Config) -> Option<String> {
         // module gets no stand-in: a build tool that follows a link named
         // `python3` to its end would take loadgate for the interpreter.
         let interpreter = call.program.starts_with("python") && !settings.stand_ins.contains(&call.program);
-        if (call.program.contains('/') || interpreter) && !call.locked && judge::is_listed(&call.signature, None, settings, &rules) {
+        if (call.program.contains('/') || interpreter || moved) && !call.locked && judge::is_listed(&call.signature, None, settings, &rules) {
             text.splice(call.at..call.at, front.chars());
             in_front = true;
         }
@@ -87,7 +89,10 @@ fn watched_text(command: &str, cwd: &Path, config: &Config) -> Option<String> {
     if stand_ins.is_none() && !in_front {
         return None;
     }
-    let path = stand_ins.map(|dir| format!("PATH={}:\"$PATH\" ", quote(&[dir.to_string_lossy().into_owned()])));
+    let path = stand_ins.map(|dir| {
+        let shells = stand_in::keep_first(&dir).unwrap_or_default();
+        format!("PATH={}:\"$PATH\" {shells}", quote(&[dir.to_string_lossy().into_owned()]))
+    });
     let waits = named_reason(command)
         .filter(|name| settings.refuse && settings.reasons.iter().any(|reason| reason.waits_for_game && reason.name == *name))
         .map(|name| format!("{} || exit {}; ", quote(&[program.to_string_lossy().into_owned(), "offload".into(), "wait-for-game".into(), name.into()]), crate::slices::builds::REFUSED));
@@ -120,6 +125,7 @@ mod tests {
             front("cd app && .venv/bin/python -m unittest discover -p 'test_*.py' && python3 -m unittest a.b").as_deref(),
             Some("cd app && LG offload run -- .venv/bin/python -m unittest discover -p 'test_*.py' && LG offload run -- python3 -m unittest a.b")
         );
+        assert_eq!(front(". .venv/bin/activate && pytest -q").as_deref(), Some(". .venv/bin/activate && LG offload run -- pytest -q"));
         for untouched in ["python3 x.py", ".venv/bin/python -c 'import unittest'", "python3 -m http.server", "cargo test", "flock /l .venv/bin/pytest", ".venv/bin/ruby x", "ls .venv/bin/pytest"] {
             assert_eq!(front(untouched), None, "{untouched}");
         }

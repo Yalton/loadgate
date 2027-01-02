@@ -37,7 +37,9 @@ pub fn tree_top(dir: &Path) -> Option<&Path> {
 /// repository's. `argv` is None when its words are not known.
 pub fn is_listed(signature: &str, argv: Option<&[String]>, settings: &Offload, rules: &Rules) -> bool {
     let with_reason = settings.reasons.iter().flat_map(|reason| &reason.commands);
-    settings.commands.iter().chain(with_reason).chain(&rules.travel.commands).any(|listed| is_kind(signature, argv, listed))
+    let heavy = settings.heavy.iter().map(|entry| entry.strip_suffix(" *").unwrap_or(entry));
+    let others = settings.commands.iter().chain(with_reason).chain(&rules.travel.commands);
+    others.map(String::as_str).chain(heavy).any(|listed| is_kind(signature, argv, listed))
 }
 
 /// Whether a command is of the kind `listed`, a signature with the options it
@@ -153,6 +155,15 @@ impl Work<'_> {
         })
     }
 
+    /// The words after the program that does the work: after `pytest` in `uv
+    /// run pytest -q`.
+    fn args(&self) -> &[String] {
+        let program = self.signature.split(' ').next().unwrap_or_default();
+        let named = |word: &String| word.rsplit('/').next() == Some(program);
+        let at = self.argv.iter().position(named).or_else(|| self.argv.iter().position(|word| word != "env" && !word.contains('=')));
+        at.map_or(&[], |at| &self.argv[at + 1..])
+    }
+
     /// Why the command is expected to cost at least `min_cpu_seconds`, or
     /// why not. Only runs of the very same words tell: a kind such as `cargo
     /// test` holds single tests and whole suites. Words never run before are
@@ -164,9 +175,7 @@ impl Work<'_> {
         if listed == Some((ledger::Class::Light, Source::Repository)) {
             return Err("listed as light".to_string());
         }
-        let program = self.argv.iter().position(|word| word != "env" && !word.contains('='));
-        let args = program.map_or(&[][..], |at| &self.argv[at + 1..]);
-        if context.config.offload.heavy.iter().any(|entry| is_suite(entry, self.signature, args, self.dir)) {
+        if context.config.offload.heavy.iter().any(|entry| is_suite(entry, self.signature, self.args(), self.dir)) {
             return Ok("the settings list it as heavy".to_string());
         }
         match context.costs.median(&self.root(), &quote(&self.remote_words(&context.config.offload))) {

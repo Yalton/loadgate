@@ -5,6 +5,7 @@
 //! being there.
 
 use crate::ledger;
+use crate::slices::reserve::quote;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -35,6 +36,54 @@ pub fn prepare(names: &[String], loadgate: &Path) -> Option<PathBuf> {
         }
     }
     Some(dir)
+}
+
+/// The startup files zsh looks for in `ZDOTDIR`.
+const ZSH_FILES: &[&str] = &[".zshenv", ".zprofile", ".zshrc", ".zlogin"];
+
+/// The settings, as shell text, that keep the stand-ins in `stand_ins` first
+/// in the PATH of shells an agent's command starts: a user's startup files
+/// often put a directory in front again. Those shells read loadgate's files
+/// in place of the user's, and these read the user's first. None when the
+/// files cannot be written.
+pub fn keep_first(stand_ins: &Path) -> Option<String> {
+    let dir = stand_ins.with_file_name("shells");
+    let text = |path: &Path| quote(&[path.to_string_lossy().into_owned()]);
+    let (own, first) = (text(&dir), text(stand_ins));
+    std::fs::create_dir_all(&dir).ok()?;
+    let write = |name: &str, content: String| {
+        let file = dir.join(name);
+        // Written only when it differs: another session may be reading it.
+        std::fs::read_to_string(&file).is_ok_and(|now| now == content) || ledger::replace(&file, &content).is_ok()
+    };
+    for name in ZSH_FILES {
+        // Without the agent's command around it, as in a terminal it opened,
+        // the shell gets the user's own setting back.
+        let content = format!(
+            "# Written by loadgate; read by zsh in commands of agents only.\n\
+             ZDOTDIR=${{LOADGATE_ZDOTDIR:-$HOME}}\n\
+             [[ -r $ZDOTDIR/{name} ]] && source $ZDOTDIR/{name}\n\
+             if [[ -d /proc/${{LOADGATE_METER:-none}} ]]; then\n\
+             PATH={first}:$PATH\n\
+             export LOADGATE_ZDOTDIR=$ZDOTDIR ZDOTDIR={own}\n\
+             fi\n"
+        );
+        if !write(name, content) {
+            return None;
+        }
+    }
+    let bash = format!(
+        "# Written by loadgate; read by bash in commands of agents only.\n\
+         [ -r \"$LOADGATE_BASH_ENV\" ] && . \"$LOADGATE_BASH_ENV\"\n\
+         [ -d \"/proc/${{LOADGATE_METER:-none}}\" ] && PATH={first}:$PATH\n"
+    );
+    let bash_env = dir.join("bash_env");
+    write("bash_env", bash).then(|| {
+        format!(
+            "LOADGATE_ZDOTDIR=\"${{LOADGATE_ZDOTDIR:-${{ZDOTDIR:-$HOME}}}}\" ZDOTDIR={own} LOADGATE_BASH_ENV=\"${{LOADGATE_BASH_ENV:-$BASH_ENV}}\" BASH_ENV={} ",
+            text(&bash_env)
+        )
+    })
 }
 
 /// The program `name` stands in front of: the next one in PATH that is not
@@ -69,7 +118,7 @@ pub fn under_a_meter() -> bool {
 }
 
 /// Shell bookkeeping, beside loadgate's own variables.
-const NOT_CARRIED: &[&str] = &["_", "PWD", "OLDPWD", "SHLVL", "PATH"];
+const NOT_CARRIED: &[&str] = &["_", "PWD", "OLDPWD", "SHLVL", "PATH", "ZDOTDIR", "BASH_ENV"];
 
 /// The variables that the agent's command set, as this process sees them:
 /// those that differ from the environment of the meter, process `meter`.
