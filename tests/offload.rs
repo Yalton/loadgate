@@ -42,7 +42,7 @@ impl Pool {
         let state = state.canonicalize().unwrap();
         let config = format!(
             "[offload]\nmin_cpu_seconds = 0\nstand_ins = [\"cargo\", \"flock\", \"shoot\"]\nmarker = \"pool.toml\"\ncommand = \"pool run --\"\n{settings}\n\
-             [builds]\nmemory_max_gb = 1000\nsignatures = [\"none\"]\n[agent_slices]\npatterns = [\"none-*.slice\"]\n[agent_memory]\nmax_gb = 1000\njob_start_gb = 0.1\ngame_check_seconds = 0.1\ngame_command = \"test -e {}/game\"\n{REASONS}",
+             [builds]\nmemory_max_gb = 1000\nstart_free_gb = 0\nrefuse_free_gb = 0\npressure_limit = 100\nsignatures = [\"none\"]\n[agent_slices]\npatterns = [\"none-*.slice\"]\n[agent_memory]\nmax_gb = 1000\njob_start_gb = 0.1\ngame_check_seconds = 0.1\ngame_command = \"test -e {}/game\"\n{REASONS}",
             state.display()
         );
         std::fs::write(state.join("config/loadgate/config.toml"), config).unwrap();
