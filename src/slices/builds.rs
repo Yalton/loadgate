@@ -16,6 +16,7 @@
 //! it with /proc, cgroup v2 and `systemd-run`; elsewhere there is no host and
 //! builds run as before.
 
+use super::shared;
 use crate::config::{Builds, Config};
 use crate::signature::{self, Analysis, Exempt};
 use std::ffi::OsString;
@@ -102,6 +103,29 @@ pub fn work_slice(parent: &str) -> String {
 pub fn slice_path(manager: &Path, name: &str) -> PathBuf {
     let dashes = name.match_indices('-').map(|(at, _)| format!("{}.slice", &name[..at]));
     dashes.chain([name.to_string()]).fold(manager.to_path_buf(), |path, part| path.join(part))
+}
+
+/// Every process in the cgroup `dir` and below it.
+pub fn pids_under(dir: &Path) -> Vec<u32> {
+    let mut pids = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        if let Ok(text) = std::fs::read_to_string(dir.join("cgroup.procs")) {
+            pids.extend(text.lines().filter_map(|line| line.trim().parse::<u32>().ok()));
+        }
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            // The file type from the directory entry: no stat per file.
+            let folders = entries.flatten().filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()));
+            pending.extend(folders.map(|entry| entry.path()));
+        }
+    }
+    pids
+}
+
+/// The memory limit the cgroup `dir` shows, in GB; None without one.
+pub fn limit_shown(dir: &Path) -> Option<f64> {
+    let text = std::fs::read_to_string(dir.join("memory.max")).ok()?;
+    text.trim().parse::<u64>().ok().map(|bytes| bytes as f64 / GB)
 }
 
 /// Keep the configured limits on the builds slice while it exists. Called
@@ -219,7 +243,7 @@ pub fn kind(analysis: &Analysis, signatures: &[String]) -> Kind {
 }
 
 /// What the memory check says at one moment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Admit {
     Start,
     Wait,
@@ -243,6 +267,18 @@ pub fn admit(builds: &Builds, memory: &Memory, waited: f64) -> Admit {
         Admit::Refuse
     } else {
         Admit::Start
+    }
+}
+
+/// The check against the shared limit: there must be room for a job. After
+/// the wait it is refused, never started all the same.
+pub fn admit_shared(room: f64, needed: f64, waited: f64, wait_seconds: f64) -> Admit {
+    if room >= needed {
+        Admit::Start
+    } else if waited < wait_seconds {
+        Admit::Wait
+    } else {
+        Admit::Refuse
     }
 }
 
@@ -286,12 +322,36 @@ pub fn waiting_message(builds: &Builds, memory: &Memory, offload: Option<&str>, 
 
 pub fn refused_message(builds: &Builds, memory: &Memory, offload: Option<&str>, command: &str) -> String {
     format!(
-        "loadgate: build not started: memory is low ({}; a build needs at least {} GB) after waiting {} s. \
-         Wait and try again, or {}.",
+        "loadgate: build not started: memory is low ({}; a build needs at least {} GB) after waiting {} s. {}",
         describe(memory),
         builds.refuse_free_gb,
         builds.wait_seconds,
+        instead(offload, command)
+    )
+}
+
+/// What to do with a job that was not started.
+fn instead(offload: Option<&str>, command: &str) -> String {
+    format!(
+        "Do not try again in a loop or start it here in another way; {}. \
+         If that is closed or cannot run it, stop and report that this job did not run.",
         elsewhere(offload, command)
+    )
+}
+
+pub fn shared_waiting_message(look: &shared::Look, needed: f64, wait_seconds: f64, offload: Option<&str>, command: &str) -> String {
+    format!(
+        "loadgate: this job waits up to {wait_seconds} s for memory: {}, and a job needs {needed} GB. To skip the wait, {}.",
+        look.describe(),
+        elsewhere(offload, command)
+    )
+}
+
+pub fn shared_refused_message(look: &shared::Look, needed: f64, wait_seconds: f64, offload: Option<&str>, command: &str) -> String {
+    format!(
+        "loadgate: job not started after waiting {wait_seconds} s: {}, and a job needs {needed} GB. {}",
+        look.describe(),
+        instead(offload, command)
     )
 }
 
@@ -307,9 +367,8 @@ pub fn limit_message(builds: &Builds, offload: Option<&str>, command: &str) -> S
 /// A build about to start, with the host that will run it.
 pub struct Build {
     host: Box<dyn Host>,
-    builds: Builds,
+    config: Config,
     checked: bool,
-    offload: Option<String>,
 }
 
 /// The build signatures: the compiled-in list and the configured extras.
@@ -351,6 +410,19 @@ pub fn prepare(command: &str, config: &Config, root: Option<&Path>) -> Option<Bu
     plan(config, checked)
 }
 
+/// The memory check for a program that a script of an agent's command
+/// starts by name, seen through its stand-in. The meter saw only the script,
+/// and the slice watcher moves the build only after it has started. Some:
+/// refused, with the exit code. Only with the shared limit.
+pub fn refuse_started(words: &[String]) -> Option<u8> {
+    let config = Config::load().ok().filter(|config| config.agent_memory.is_some())?;
+    let command = super::reserve::quote(words);
+    let root = std::env::current_dir().ok().as_deref().and_then(signature::repository_root);
+    let mut build = prepare(&command, &config, root.as_deref())?;
+    build.checked &= std::env::var("LOADGATE").map_or(true, |value| value != "local");
+    build.wait_for_memory(&command).err()
+}
+
 /// The plan for a heavy job started through `loadgate capped` or `loadgate
 /// reserve`. Those runners are what agents are told to use for their
 /// heaviest work, builds or not, so every command they run counts as a
@@ -369,58 +441,87 @@ fn plan(config: &Config, checked: bool) -> Option<Build> {
     }
     Some(Build {
         host,
-        builds: config.builds.clone(),
+        config: config.clone(),
         checked,
-        offload: config.offload_command.clone(),
     })
 }
 
 impl Build {
-    /// Wait for memory as `admit` says, telling the agent on stderr that it
-    /// waits. Err: refused, with the exit code to use.
+    /// Wait for memory as `admit` and `admit_shared` say, telling the agent
+    /// on stderr that it waits. Err: refused, with the exit code to use.
+    /// `LOADGATE=local` skips the first check, not the shared limit.
     pub fn wait_for_memory(&self, command: &str) -> Result<(), u8> {
-        if !self.checked {
-            return Ok(());
-        }
+        let builds = &self.config.builds;
+        let offload = self.config.offload_command.as_deref();
+        let needed = self.config.agent_memory.as_ref().map_or(0.0, |memory| memory.job_start_gb);
         let clock = Instant::now();
         let mut told = false;
         loop {
+            let waited = clock.elapsed().as_secs_f64();
             let memory = self.host.memory();
-            match admit(&self.builds, &memory, clock.elapsed().as_secs_f64()) {
+            let machine = if self.checked { admit(builds, &memory, waited) } else { Admit::Start };
+            let look = shared::look(&self.config);
+            let room = look.as_ref().map_or(Admit::Start, |look| admit_shared(look.room(), needed, waited, builds.wait_seconds));
+            // The shared limit explains itself when it is what stops the job.
+            let short = look.as_ref().filter(|_| room != Admit::Start);
+            match machine.max(room) {
                 Admit::Start => {
                     if told {
-                        eprintln!(
-                            "loadgate: starting the build after waiting {:.0} s ({}).",
-                            clock.elapsed().as_secs_f64(),
-                            describe(&memory)
-                        );
+                        eprintln!("loadgate: starting the build after waiting {waited:.0} s ({}).", describe(&memory));
                     }
                     return Ok(());
                 }
                 Admit::Refuse => {
-                    eprintln!("{}", refused_message(&self.builds, &memory, self.offload.as_deref(), command));
+                    eprintln!(
+                        "{}",
+                        match short {
+                            Some(look) => shared_refused_message(look, needed, builds.wait_seconds, offload, command),
+                            None => refused_message(builds, &memory, offload, command),
+                        }
+                    );
                     return Err(REFUSED);
                 }
                 Admit::Wait => {
                     if !told {
-                        eprintln!("{}", waiting_message(&self.builds, &memory, self.offload.as_deref(), command));
+                        eprintln!(
+                            "{}",
+                            match short {
+                                Some(look) => shared_waiting_message(look, needed, builds.wait_seconds, offload, command),
+                                None => waiting_message(builds, &memory, offload, command),
+                            }
+                        );
                         told = true;
                     }
-                    let left = (self.builds.wait_seconds - clock.elapsed().as_secs_f64()).max(0.0);
-                    std::thread::sleep(Duration::from_secs_f64(self.builds.check_seconds.min(left).max(0.05)));
+                    let left = (builds.wait_seconds - waited).max(0.0);
+                    std::thread::sleep(Duration::from_secs_f64(builds.check_seconds.min(left).max(0.05)));
                 }
             }
         }
     }
 
+    /// The limits the builds slice should have now. With the shared limit
+    /// the watcher's value stands while a watcher runs; else it is worked out
+    /// here.
+    fn limits(&self) -> Builds {
+        let mut builds = self.config.builds.clone();
+        if let (Some(look), Some(most), Ok(dir)) = (shared::look(&self.config), builds.memory_max_gb, super::locate()) {
+            let shown = limit_shown(&dir.join(&builds.slice)).filter(|shown| *shown <= most);
+            builds.memory_max_gb = Some(match shown {
+                Some(shown) if shared::watched_limit().is_some() => shown,
+                _ => shared::jobs_limit(look.limit.gb, most, &look, shown),
+            });
+        }
+        builds
+    }
+
     /// The slice around all builds, which has their memory limit.
     pub fn slice(&self) -> &str {
-        &self.builds.slice
+        &self.config.builds.slice
     }
 
     /// Make sure the slice exists with the configured limits.
     pub fn prepare_slice(&self) -> Result<(), String> {
-        self.host.prepare_slice(&self.builds)
+        self.host.prepare_slice(&self.limits())
     }
 
     /// Start `program` among the builds, or in `own`, a slice of its own
@@ -428,15 +529,18 @@ impl Build {
     /// scope. Err: it could not be put there; the caller then runs it as
     /// before, so a broken slice never stops a build.
     pub fn spawn(&self, own: Option<&str>, program: &[OsString], properties: &[String]) -> Result<Scoped, String> {
-        self.host.prepare_slice(&self.builds)?;
-        let slice = own.map_or_else(|| work_slice(&self.builds.slice), str::to_string);
+        self.host.prepare_slice(&self.limits())?;
+        let slice = own.map_or_else(|| work_slice(&self.config.builds.slice), str::to_string);
         self.host.spawn(&slice, program, properties)
     }
 
     /// Say why the build ended when the memory limit stopped it.
     pub fn report_end(&self, ended: &Ended, command: &str) {
         if ended.out_of_memory {
-            eprintln!("{}", limit_message(&self.builds, self.offload.as_deref(), command));
+            eprintln!("{}", limit_message(&self.config.builds, self.config.offload_command.as_deref(), command));
+            if let Some(look) = shared::look(&self.config) {
+                eprintln!("loadgate: that limit is what the sessions leave: {}.", look.describe());
+            }
         }
     }
 }
@@ -637,6 +741,7 @@ mod tests {
         let refused = refused_message(&b, &memory(5.25, 30.0), Some("vapula run --"), "cargo build");
         assert!(refused.contains("5.2 GB free"), "{refused}");
         assert!(refused.contains("vapula run -- cargo build"), "{refused}");
+        assert!(refused.contains("Do not try again in a loop") && refused.contains("stop and report"), "{refused}");
         let waiting = waiting_message(&b, &memory(11.0, 0.0), None, "cargo build");
         assert!(waiting.starts_with("loadgate: waiting for memory"), "{waiting}");
         assert!(waiting.contains("11.0 GB free") && waiting.contains("60 s"), "{waiting}");
@@ -644,6 +749,21 @@ mod tests {
         let stopped = limit_message(&b, Some("vapula run --"), "cargo build");
         assert!(stopped.contains("30 GB memory limit"), "{stopped}");
         assert!(stopped.contains("vapula run -- cargo build"), "{stopped}");
+    }
+
+    #[test]
+    fn a_job_needs_room_under_the_shared_limit_and_never_starts_without_it() {
+        assert_eq!(admit_shared(4.0, 4.0, 0.0, 60.0), Admit::Start);
+        assert_eq!(admit_shared(3.9, 4.0, 59.0, 60.0), Admit::Wait);
+        assert_eq!(admit_shared(3.9, 4.0, 60.0, 60.0), Admit::Refuse);
+        assert_eq!(admit_shared(-2.0, 4.0, 60.0, 60.0), Admit::Refuse);
+        assert_eq!(Admit::Start.max(Admit::Refuse), Admit::Refuse);
+        let limit = shared::Limit { gb: 20.0, reason: "a game runs".into() };
+        let look = shared::Look { limit, sessions: 15.5, jobs: 2.25 };
+        let refused = shared_refused_message(&look, 4.0, 60.0, Some("vapula run --"), "make");
+        for part in ["20 GB while a game runs", "hold 15.5 GB", "jobs 2.2 GB", "needs 4 GB", "vapula run -- make", "did not run"] {
+            assert!(refused.contains(part), "{part}: {refused}");
+        }
     }
 
     #[test]

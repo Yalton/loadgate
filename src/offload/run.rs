@@ -12,7 +12,7 @@ use crate::ledger;
 use crate::meter::{self, Cost};
 use crate::seed::Rules;
 use crate::signature;
-use crate::slices::{load, matches, reserve::quote};
+use crate::slices::{builds, load, matches, reserve::quote};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -35,12 +35,21 @@ pub fn command(args: Vec<OsString>) -> u8 {
 pub fn as_stand_in(name: &OsStr, args: &[OsString]) -> u8 {
     let base = Path::new(name).file_name().unwrap_or(name);
     match stand_in::real_program(base) {
+        Some(_) if held_back(base, args).is_some() => builds::REFUSED,
         Some(program) => Start { program, name, args }.go(),
         None => {
             eprintln!("{}: command not found", base.to_string_lossy());
             127
         }
     }
+}
+
+/// Whether a heavy job started by a script finds no memory; it has then
+/// waited and said why it does not run.
+fn held_back(name: &OsStr, args: &[OsString]) -> Option<u8> {
+    let words: Vec<String> = std::iter::once(name).chain(args.iter().map(OsString::as_os_str)).map(|word| word.to_string_lossy().into_owned()).collect();
+    // Nothing in here may lose the command, not even a panic.
+    std::panic::catch_unwind(|| stand_in::under_a_meter().then(|| builds::refuse_started(&words)).flatten()).ok().flatten()
 }
 
 struct Start<'a> {

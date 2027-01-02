@@ -717,7 +717,7 @@ The `[builds]` table switches it on (`memory_max_gb` set). Then:
   starts it, unless less than `refuse_free_gb` is available: then it
   refuses with exit code 75 and a message naming the free memory and the
   offload command. `LOADGATE=local` in front of the build skips the check,
-  not the slice. Unknown memory starts the build.
+  not the slice and not the shared limit (see "Shared memory limit"). Unknown memory starts the build.
 - **Failing open.** The meter passes the scope a pipe;
   `loadgate scope-started FD -- SHELL -c COMMAND` (internal) writes one
   byte to it inside the scope and then becomes the shell, so the process id,
@@ -800,6 +800,67 @@ The `[builds]` table switches it on (`memory_max_gb` set). Then:
 
 Not covered: build processes outside the agent slices (an editor or
 terminal the owner started) stay where they are.
+
+## Shared memory limit
+
+Requirement (owner, 2027-01-01): all agents together, builds included, stay
+under one amount of memory, a smaller one while the desktop is used and the
+smallest while a game runs. On that day a desktop of 64 GB ran out of memory
+during a game: agent sessions and their files in /tmp held 16 GB, a build
+in a script added more, and the out-of-memory guard ended 183 helper
+windows of the game launcher before it ended the build.
+
+`[agent_memory]` switches it on. It needs `[builds]` and agent slice
+patterns. Then, every round, the slice watcher (`src/slices/shared.rs`):
+
+- **Picks the limit.** `game_max_gb` while `game_command` exits 0,
+  `away_max_gb` while `[agent_slices.away]` says nobody is there, `max_gb`
+  otherwise. An answer that cannot be had counts as a game. The heartbeat
+  carries the limit to jobs about to start; without a running watcher they
+  use the lowest.
+- **Measures what is held.** For each slice `anon + shmem + kernel -
+  slab_reclaimable` from `memory.stat`. Files in a tmpfs such as /tmp are
+  `shmem` of the group that wrote them, also after the session has ended.
+  Page cache does not count: the kernel drops it when needed.
+- **Limits the jobs only.** The slices are siblings with changing names, so
+  no kernel limit spans them, and a limit on a session slice would end or
+  stall the sessions. The builds slice gets what the sessions leave as
+  `MemoryMax`, at most `builds.memory_max_gb` and at least 1 % of the limit.
+  Sessions and /tmp files alone above the limit therefore end nothing; they
+  only keep jobs from starting.
+- **Lets running jobs finish.** When the limit drops, jobs that use the
+  processor keep the one they started under until they have been quiet for
+  30 s. The builds slice is never set below what its jobs hold. So for a
+  while the total can be above the new limit; the guard below is for that.
+- **Marks the processes.** `oom_score_adj` is raised to `job_oom_score`
+  (1000) in the builds slice and `session_oom_score` (400) in the agent
+  slices. The kernel, earlyoom and similar guards go by the score it leads
+  to, so jobs go first, then sessions, and only then what the person at the
+  desktop started. Raising needs no privileges. A guard that adds points by
+  program name (`earlyoom --prefer`, `--avoid`) can undo this order: give it
+  only names it must never end (`--ignore`).
+
+**Starting a job.** Besides the check of free memory (see "Builds slice"), a
+job needs `job_start_gb` of room under the limit. It waits up to
+`builds.wait_seconds` and is then refused with exit code 75 and a message
+with the amounts and the offload command. It is never started all the same,
+also not with `LOADGATE=local`. A job started by a script is checked when
+it starts, through the stand-ins (`offload.stand_ins`, see "Offload"), which
+the meter puts in the `PATH` with `[agent_memory]` on, whatever
+`offload.mode` says. What has no stand-in, or is started by its full path
+in a script, is still moved into the builds slice and limited there.
+
+`loadgate slices status` shows the limit, its reason, what is held and what
+is left. Without the table everything works as before; the watcher then puts
+`builds.memory_max_gb` back by itself. The raised scores stay until a
+process ends.
+
+What was looked at first: systemd-oomd ends whole groups by memory pressure
+and would take sessions; nohang can match groups but replaces the guard a
+distribution ships; earlyoom only knows names. Scores work with all three.
+
+`tests/memory-limit-proof.sh` proves it on a real systemd with made-up
+sessions and a made-up hog. Run it on a test machine or in a container.
 
 ## Offload
 
@@ -974,6 +1035,16 @@ move_every_seconds = 0.5         # how often it looks
 min_cores      = 2               # cores builds keep, also beside a reserved run
 processes      = ["cargo", "rustc", "dotnet build", "dotnet MSBuild.dll", "..."]  # default: config.rs DEFAULT_PROCESSES
 never_move     = ["rust-analyzer", "godot", "steam", "..."]                       # default: config.rs DEFAULT_NEVER_MOVE
+
+[agent_memory]                   # see "Shared memory limit"; no table: off
+max_gb         = 26              # agent slices and builds together, desktop in use; needed
+# game_max_gb    = 20            # while a game runs; unset: max_gb
+# away_max_gb    = 30            # while nobody is there ([agent_slices.away]); unset: max_gb
+# game_command   = "..."         # exits 0 while a game runs, 1 while none does
+game_check_seconds = 3
+job_start_gb   = 4               # a job starts only with this much left
+job_oom_score  = 1000            # oom_score_adj of jobs and of sessions, only raised
+session_oom_score = 400
 
 [offload]                        # see "Offload"
 mode           = "off"           # or "record", or "send"

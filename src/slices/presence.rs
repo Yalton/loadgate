@@ -8,7 +8,7 @@
 //! or listens to without touching either. Whatever cannot be read counts as
 //! somebody being there.
 
-use crate::config::{AgentSlices, Away, Config};
+use crate::config::{AgentMemory, AgentSlices, Away, Config};
 use crate::probe;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -99,6 +99,53 @@ fn limit_for(settings: &AgentSlices, reading: Option<(&Reading, Duration)>) -> O
     })
 }
 
+/// Whether a reading taken `age` ago says that nobody is there.
+fn nobody(settings: &AgentSlices, reading: Option<(&Reading, Duration)>) -> bool {
+    let normal = AgentSlices { max_cores: Some(0.0), ..settings.clone() };
+    settings.away.is_some() && limit_for(&normal, reading).is_some_and(|(cores, _)| cores > 0.0)
+}
+
+/// Whether a game runs, as `agent_memory.game_command` tells, looked at on
+/// a thread of its own like the rest.
+pub struct GameWatch {
+    latest: Arc<Mutex<Option<(bool, Instant)>>>,
+}
+
+/// A command's answer: only a plain "no" means that no game runs.
+fn says_game(answer: Result<probe::Answer, String>) -> bool {
+    !answer.is_ok_and(|answer| answer.code == Some(1))
+}
+
+impl GameWatch {
+    pub fn start() -> GameWatch {
+        let latest: Arc<Mutex<Option<(bool, Instant)>>> = Arc::default();
+        let shared = latest.clone();
+        let spawned = std::thread::Builder::new().name("loadgate-game".to_string()).spawn(move || loop {
+            let memory = Config::load().ok().and_then(|config| config.agent_memory);
+            let pause = memory.as_ref().map_or(LONGEST_PAUSE, |memory| Duration::from_secs_f64(memory.game_check_seconds));
+            if let Some(command) = memory.and_then(|memory| memory.game_command) {
+                let game = says_game(probe::run(&command, None, pause));
+                *shared.lock().unwrap_or_else(|poison| poison.into_inner()) = Some((game, Instant::now()));
+            }
+            std::thread::sleep(pause);
+        });
+        if let Err(err) = spawned {
+            eprintln!("cannot start the game check, so a game counts as running: {err}");
+        }
+        GameWatch { latest }
+    }
+
+    /// None: it cannot be told. Without a command there is no game.
+    pub fn runs(&self, memory: &AgentMemory) -> Option<bool> {
+        if memory.game_command.is_none() {
+            return Some(false);
+        }
+        let (game, at) = (*self.latest.lock().unwrap_or_else(|poison| poison.into_inner()))?;
+        let fresh = at.elapsed().as_secs_f64() <= 2.0 * memory.game_check_seconds + STALE_MARGIN_SECONDS;
+        fresh.then_some(game)
+    }
+}
+
 type Latest = Arc<Mutex<Option<(Reading, Instant)>>>;
 
 /// Looks on a thread of its own, so a slow check never holds up a round of
@@ -150,6 +197,12 @@ impl Monitor {
     pub fn limit(&self, settings: &AgentSlices) -> Option<(f64, String)> {
         let latest = self.latest.lock().unwrap_or_else(|poison| poison.into_inner());
         limit_for(settings, latest.as_ref().map(|(reading, at)| (reading, at.elapsed())))
+    }
+
+    /// Whether nobody is at the desktop now.
+    pub fn nobody(&self, settings: &AgentSlices) -> bool {
+        let latest = self.latest.lock().unwrap_or_else(|poison| poison.into_inner());
+        nobody(settings, latest.as_ref().map(|(reading, at)| (reading, at.elapsed())))
     }
 
     /// Wait out the pause between rounds, or less when the answer changes.
@@ -247,5 +300,24 @@ mod tests {
         let off = AgentSlices { away: None, ..settings() };
         assert_eq!(limit_for(&off, Some((&Reading::Away, Duration::ZERO))).unwrap().0, 12.0);
         assert_eq!(limit_for(&AgentSlices::default(), None), None);
+    }
+
+    #[test]
+    fn nobody_is_there_only_by_a_fresh_reading_also_without_a_core_limit() {
+        let away = (&Reading::Away, Duration::from_secs(1));
+        assert!(nobody(&settings(), Some(away)));
+        assert!(nobody(&AgentSlices { max_cores: None, ..settings() }, Some(away)));
+        assert!(!nobody(&settings(), Some((&Reading::Away, Duration::from_secs(60)))));
+        assert!(!nobody(&settings(), Some((&Reading::Present("x".into()), Duration::ZERO))));
+        assert!(!nobody(&settings(), None));
+        assert!(!nobody(&AgentSlices { away: None, ..settings() }, Some(away)));
+    }
+
+    #[test]
+    fn only_a_plain_no_means_that_no_game_runs() {
+        assert!(!says_game(said(1, "")));
+        assert!(says_game(said(0, "")));
+        assert!(says_game(said(127, "")));
+        assert!(says_game(Err("no answer within 3 s".into())));
     }
 }

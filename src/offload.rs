@@ -41,7 +41,7 @@ pub fn command(args: &[String]) -> u8 {
 pub fn observe(command: &str, cwd: Option<PathBuf>) -> Observation {
     let instead = Config::load()
         .ok()
-        .filter(|config| config.offload.record)
+        .filter(|config| config.offload.record || config.agent_memory.is_some())
         .and_then(|config| watched_text(command, &cwd.unwrap_or_default(), &config));
     let sent = instead.is_some();
     Observation {

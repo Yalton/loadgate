@@ -20,7 +20,7 @@
 //! `loadgate reserve` (in `reserve`) asks the watcher for a fixed share of
 //! the limit for one run; the two share the state in `reservation`.
 
-use crate::config::{AgentSlices, Config};
+use crate::config::{self, AgentSlices, Config};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -32,12 +32,13 @@ pub mod load;
 mod presence;
 pub mod reservation;
 pub mod reserve;
+pub mod shared;
+mod unit;
 use builds::{inside, work_slice};
 use limit::{plan_limit, plan_reserved, reservation_in_force, Meter};
 use reservation::{Ended, Heartbeat, Reservation};
+use unit::install;
 
-pub const UNIT_NAME: &str = "loadgate-slices.service";
-const MARKER: &str = "# Written by `loadgate slices install`.";
 const DEFAULT_INTERVAL_SECONDS: u64 = 3;
 
 const USAGE: &str = "\
@@ -425,6 +426,7 @@ fn status(json: bool) -> Result<bool, Error> {
         .ok()
         .map(|config| builds::find_builds(&config.builds, &|cgroup| in_agent_slice(&settings, cgroup)))
         .unwrap_or_default();
+    let memory = Config::load().ok().and_then(|config| shared::look(&config));
     if json {
         let moves: Vec<_> = outside
             .iter()
@@ -450,6 +452,13 @@ fn status(json: bool) -> Result<bool, Error> {
             "slices": list,
             "reservation": reserved,
             "builds_outside": moves,
+            "memory": memory.as_ref().map(|look| serde_json::json!({
+                "limit_gb": look.limit.gb,
+                "reason": look.limit.reason,
+                "sessions_gb": look.sessions,
+                "jobs_gb": look.jobs,
+                "room_gb": look.room(),
+            })),
         });
         println!("{shown}");
         return Ok(true);
@@ -474,6 +483,9 @@ fn status(json: bool) -> Result<bool, Error> {
         let now = in_force.map_or("unknown, no watcher is running".to_string(), |cores| format!("{cores} cores"));
         let why = reason.map_or(String::new(), |reason| format!(" ({reason})"));
         println!("While nobody is at the desktop: {} cores. In force now: {now}{why}.", away.max_cores);
+    }
+    if let Some(look) = &memory {
+        println!("Shared memory limit: {}; {:.1} GB left.", look.describe(), look.room());
     }
     if let Some(reserved) = reserved {
         println!(
@@ -527,10 +539,13 @@ fn watch(interval: Duration) -> Result<bool, Error> {
     let mut meter = Meter::default();
     let mut gauge = load::Gauge::default();
     let monitor = presence::Monitor::start();
+    let games = presence::GameWatch::start();
+    let mut keeper = shared::Keeper::default();
+    let mut memory: Option<shared::Limit> = None;
     let state = reservation::dir();
     let mut ended: Option<Ended> = None;
     let mut in_force: Option<(f64, String)> = None;
-    let beat = |acknowledged: Option<String>, ended: &Option<Ended>, in_force: &Option<(f64, String)>| {
+    let beat = |acknowledged: Option<String>, ended: &Option<Ended>, in_force: &Option<(f64, String)>, memory: &Option<shared::Limit>| {
         let Some(state) = &state else { return };
         let heartbeat = Heartbeat {
             pid: std::process::id(),
@@ -540,6 +555,7 @@ fn watch(interval: Duration) -> Result<bool, Error> {
             ended: ended.clone(),
             limit: in_force.as_ref().map(|(cores, _)| *cores),
             limit_reason: in_force.as_ref().map(|(_, reason)| reason.clone()).filter(|reason| !reason.is_empty()),
+            memory: memory.clone(),
         };
         if let Err(err) = reservation::write_heartbeat(state, &heartbeat) {
             eprintln!("cannot write the heartbeat in {}: {err}", state.display());
@@ -555,11 +571,12 @@ fn watch(interval: Duration) -> Result<bool, Error> {
             Err(err) => eprintln!("keeping the last good configuration: {err}"),
         }
         let config = Config::load().ok();
-        let kept = config.as_ref().and_then(|config| builds::keep_slice(&config.builds));
-        if let Some(line) = kept.as_ref().filter(|line| last_kept.as_ref() != Some(*line)) {
-            println!("{line}");
+        let shared_by = config.as_ref().and_then(|config| config.agent_memory.as_ref());
+        let limit = shared_by.map(|by| shared::limit_now(by, games.runs(by), monitor.nobody(&settings)));
+        if limit != memory {
+            println!("shared memory limit: {}", limit.as_ref().map_or("off".to_string(), |now| format!("{} GB ({})", now.gb, now.reason)));
         }
-        last_kept = kept;
+        memory = limit;
         let reserved = state.as_deref().and_then(|state| reservation::live(state, crate::ledger::now()));
         let mut answer = Answer::default();
         let limit = monitor.limit(&settings);
@@ -575,11 +592,18 @@ fn watch(interval: Duration) -> Result<bool, Error> {
                 let weighed = [scan_parent(&dir, &settings), slices.clone()].concat();
                 report(&apply_weights(&settings, &weighed, held.map(|r| r.slice.as_str())));
                 let rates = meter.sample(&slices, Instant::now());
+                if let Some(config) = &config {
+                    let kept = keep_memory(&dir, config, memory.as_ref(), &mut keeper, jobs_work(&settings, &slices, &rates));
+                    if let Some(line) = kept.as_ref().filter(|line| last_kept.as_ref() != Some(*line)) {
+                        println!("{line}");
+                    }
+                    last_kept = kept;
+                }
                 if let Some(offload) = config.as_ref().map(|config| &config.offload).filter(|offload| offload.record) {
                     gauge.round(&dir, &slices, &settings, in_force.as_ref().map(|(cores, _)| *cores), &offload.busy);
                 }
                 if let Some((limit, _)) = in_force.clone() {
-                    let announce = |ended: &Option<Ended>| beat(None, ended, &in_force);
+                    let announce = |ended: &Option<Ended>| beat(None, ended, &in_force, &memory);
                     answer = keep_limit(
                         &dir,
                         &settings,
@@ -595,9 +619,33 @@ fn watch(interval: Duration) -> Result<bool, Error> {
             }
             Err(err) => eprintln!("{err}"),
         }
-        beat(answer.acknowledged, &ended, &in_force);
+        beat(answer.acknowledged, &ended, &in_force, &memory);
         monitor.pause(interval);
     }
+}
+
+/// Whether the heavy jobs use the processor: a tenth of a core or more in
+/// the slices inside the builds slice, or not measured yet.
+fn jobs_work(settings: &AgentSlices, slices: &[Slice], rates: &[Option<f64>]) -> bool {
+    let jobs = slices.iter().zip(rates).filter(|(slice, _)| in_builds(settings, &slice.name) && slice.populated != Some(false));
+    jobs.map(|(_, rate)| rate.unwrap_or(1.0)).sum::<f64>() >= 0.1
+}
+
+/// One round for memory: the limits on the builds slice, which with the
+/// shared limit follow what the sessions hold, and the marks on the
+/// processes. Returns a line for the log when a limit that is not meant to
+/// move changed, or could not be set.
+fn keep_memory(dir: &Path, config: &Config, limit: Option<&shared::Limit>, keeper: &mut shared::Keeper, busy: bool) -> Option<String> {
+    let (Some(by), Some(limit), Some(most)) = (&config.agent_memory, limit, config.builds.memory_max_gb) else {
+        return builds::keep_slice(&config.builds);
+    };
+    shared::mark(dir, by, &config.agent_slices);
+    let look = shared::Look::take(dir, limit.clone(), &config.agent_slices);
+    let under = keeper.limit(limit.gb, by.away_max_gb, busy, Instant::now());
+    let now = builds::limit_shown(&dir.join(&config.builds.slice));
+    let wanted = shared::jobs_limit(under, most, &look, now);
+    let kept = builds::keep_slice(&config::Builds { memory_max_gb: Some(wanted), ..config.builds.clone() });
+    kept.filter(|line| line.contains("failed"))
 }
 
 /// How often the mover reads the configuration again.
@@ -644,26 +692,6 @@ fn start_mover() {
     }
 }
 
-pub fn unit_text(exe: &Path) -> String {
-    format!(
-        "{MARKER}\n\
-         # Keeps the CPU weight, and the shared core limit when one is set, on every\n\
-         # user slice matching [agent_slices] in the loadgate configuration.\n\
-         \n\
-         [Unit]\n\
-         Description=Low CPU weight for agent slices (loadgate)\n\
-         \n\
-         [Service]\n\
-         ExecStart={} slices watch\n\
-         Restart=always\n\
-         RestartSec=5\n\
-         \n\
-         [Install]\n\
-         WantedBy=default.target\n",
-        exe.display()
-    )
-}
-
 pub(crate) fn systemctl(args: &[&str]) -> Result<(), Error> {
     let output = Command::new("systemctl")
         .arg("--user")
@@ -679,35 +707,6 @@ pub(crate) fn systemctl(args: &[&str]) -> Result<(), Error> {
             String::from_utf8_lossy(&output.stderr).trim()
         )))
     }
-}
-
-/// Write the unit into `dir` unless someone else's unit is there.
-pub fn write_unit(dir: &Path, exe: &Path, force: bool) -> Result<PathBuf, Error> {
-    let path = dir.join(UNIT_NAME);
-    if let Ok(existing) = std::fs::read_to_string(&path) {
-        if !existing.starts_with(MARKER) && !force {
-            return Err(Error::ForeignUnit(path));
-        }
-    }
-    std::fs::create_dir_all(dir).map_err(|err| Error::Io(dir.to_path_buf(), err))?;
-    std::fs::write(&path, unit_text(exe)).map_err(|err| Error::Io(path.clone(), err))?;
-    Ok(path)
-}
-
-fn install(force: bool) -> Result<bool, Error> {
-    let dir = crate::backstop::unit_dir(
-        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
-        std::env::var_os("HOME").map(PathBuf::from),
-    )
-    .ok_or(Error::NoConfigDir)?;
-    let exe = std::env::current_exe().map_err(|err| Error::Io(PathBuf::from("loadgate"), err))?;
-    let path = write_unit(&dir, &exe, force)?;
-    println!("Wrote {}", path.display());
-    systemctl(&["daemon-reload"])?;
-    systemctl(&["enable", UNIT_NAME])?;
-    systemctl(&["restart", UNIT_NAME])?;
-    println!("Enabled and started {UNIT_NAME}. Check it with `loadgate slices status`.");
-    Ok(true)
 }
 
 #[derive(Debug, PartialEq)]
@@ -966,30 +965,5 @@ mod tests {
         ] {
             assert!(parse(&words(bad)).is_err(), "accepted {bad:?}");
         }
-    }
-
-    #[test]
-    fn unit_runs_the_watcher_and_restarts() {
-        let text = unit_text(Path::new("/opt/bin/loadgate"));
-        assert!(text.starts_with(MARKER));
-        assert!(text.contains("\nExecStart=/opt/bin/loadgate slices watch\n"));
-        assert!(text.contains("\nRestart=always\n"));
-        assert!(text.contains("\nWantedBy=default.target\n"));
-    }
-
-    #[test]
-    fn unit_someone_else_wrote_is_kept_unless_forced() {
-        let dir = std::env::temp_dir().join(format!("loadgate-slices-unit-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(UNIT_NAME), "[Service]\n").unwrap();
-        let exe = Path::new("/opt/bin/loadgate");
-        assert!(matches!(
-            write_unit(&dir, exe, false),
-            Err(Error::ForeignUnit(_))
-        ));
-        write_unit(&dir, exe, true).unwrap();
-        assert!(write_unit(&dir, exe, false).is_ok());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
