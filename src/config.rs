@@ -6,8 +6,11 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+mod agent_memory_table;
 mod offload_table;
 
+pub use agent_memory_table::AgentMemory;
+use agent_memory_table::RawAgentMemory;
 pub use offload_table::{Busy, Offload, STAY_VARIABLE};
 use offload_table::RawOffload;
 
@@ -30,6 +33,9 @@ pub struct Config {
     pub agent_slices: AgentSlices,
     /// The `[builds]` table: the memory limit for build commands.
     pub builds: Builds,
+    /// The `[agent_memory]` table: one memory limit for the agent slices and
+    /// the builds together. None: only the builds are limited.
+    pub agent_memory: Option<AgentMemory>,
     /// The `[offload]` table: check commands that could run on a free host.
     pub offload: Offload,
 }
@@ -450,6 +456,7 @@ struct RawConfig {
     capped_cores: Option<u32>,
     agent_slices: Option<RawAgentSlices>,
     builds: Option<RawBuilds>,
+    agent_memory: Option<RawAgentMemory>,
     offload: Option<RawOffload>,
 }
 
@@ -482,6 +489,7 @@ impl Config {
             capped_cores: 4,
             agent_slices: AgentSlices::default(),
             builds: Builds::default(),
+            agent_memory: None,
             offload: Offload::default(),
         }
     }
@@ -506,6 +514,7 @@ impl Config {
         }
         agent_slices.builds_slice = builds.enabled().then(|| builds.slice.clone());
         agent_slices.builds_min_cores = builds.min_cores;
+        let agent_memory = raw.agent_memory.map(|memory| memory.resolve(&builds, &agent_slices)).transpose()?;
         Ok(Config {
             load_threshold: raw.load_threshold.unwrap_or(defaults.load_threshold),
             heavy_cpu_seconds: raw.heavy_cpu_seconds.unwrap_or(defaults.heavy_cpu_seconds),
@@ -518,6 +527,7 @@ impl Config {
             capped_cores: raw.capped_cores.unwrap_or(defaults.capped_cores),
             agent_slices,
             builds,
+            agent_memory,
             offload: raw.offload.unwrap_or_default().resolve()?,
         })
     }

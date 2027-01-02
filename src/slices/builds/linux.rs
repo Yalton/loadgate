@@ -477,23 +477,7 @@ impl ProcFs {
 
 impl super::Procs for ProcFs {
     fn pids(&self) -> Vec<u32> {
-        let mut pids = Vec::new();
-        let mut pending: Vec<PathBuf> = self.agent_slices.iter().map(|name| self.dir.join(name)).collect();
-        while let Some(dir) = pending.pop() {
-            if let Ok(text) = std::fs::read_to_string(dir.join("cgroup.procs")) {
-                pids.extend(text.lines().filter_map(|line| line.trim().parse::<u32>().ok()));
-            }
-            if let Ok(entries) = std::fs::read_dir(&dir) {
-                // The file type from the directory entry: no stat per file.
-                pending.extend(
-                    entries
-                        .flatten()
-                        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-                        .map(|entry| entry.path()),
-                );
-            }
-        }
-        pids
+        self.agent_slices.iter().flat_map(|name| super::pids_under(&self.dir.join(name))).collect()
     }
 
     fn parent(&self, pid: u32) -> Option<u32> {

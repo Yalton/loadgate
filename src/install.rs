@@ -73,6 +73,13 @@ capped_cores = 4
 # memory_max_gb = 30    # hard limit for all builds together; a build over it is stopped
 # swap_max_gb = 2
 # min_cores = 2         # cores builds keep while a run has cores reserved
+
+# One memory limit for the agent slices and the builds together; needs both
+# tables above. See docs/design.md section "Shared memory limit".
+# [agent_memory]
+# max_gb = 26           # unset: no shared limit
+# game_max_gb = 20      # while game_command exits 0
+# game_command = "pgrep -x mygame"
 "#;
 
 pub fn text(exe: &Path, link_exists: bool, config_path: Option<&Path>) -> String {

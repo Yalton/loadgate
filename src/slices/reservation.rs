@@ -60,6 +60,9 @@ pub struct Heartbeat {
     pub limit: Option<f64>,
     #[serde(default)]
     pub limit_reason: Option<String>,
+    /// The shared memory limit in force, with `[agent_memory]`.
+    #[serde(default)]
+    pub memory: Option<super::shared::Limit>,
 }
 
 impl Heartbeat {
@@ -249,6 +252,7 @@ mod tests {
             ended: None,
             limit: Some(12.0),
             limit_reason: None,
+            memory: None,
         };
         write_heartbeat(&dir, &beat).unwrap();
         assert_eq!(read_heartbeat(&dir), Some(beat.clone()));
