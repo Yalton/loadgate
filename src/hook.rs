@@ -51,12 +51,78 @@ pub fn pre(harness: Harness, meter: bool, record_only: bool) {
     }
 }
 
-/// After a shell command: merge new measurements into the ledger.
+/// After a shell command: merge new measurements into the ledger when due.
 pub fn post() {
     let _ = read_stdin();
     let _ = std::panic::catch_unwind(|| {
         if let Some(dir) = ledger::state_dir() {
-            let _ = ledger::fold(&dir, ledger::now());
+            let _ = ledger::fold_if_due(&dir, ledger::now());
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ledger::{self, Record, FOLD_INTERVAL_SECONDS};
+    use std::path::PathBuf;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("loadgate-hook-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample(t: f64, target: &str) -> Record {
+        Record {
+            t,
+            session: Some("s".to_string()),
+            cwd: None,
+            root: Some("/repo".to_string()),
+            cmd: target.to_string(),
+            target: Some(target.to_string()),
+            wall: 1.0,
+            user: 0.5,
+            sys: 0.1,
+            status: 0,
+            max_rss: None,
+            memory_peak: None,
+        }
+    }
+
+    #[test]
+    fn fold_if_due_creates_missing_ledger_then_waits_for_interval() {
+        let dir = scratch("fold-due");
+        let now = ledger::now();
+        ledger::append(&dir, &sample(now - 2.0, "first")).unwrap();
+        // Missing ledger.json folds immediately.
+        ledger::fold_if_due(&dir, now).unwrap();
+        assert_eq!(ledger::load(&dir).unwrap().entries.len(), 1);
+
+        // A new run within FOLD_INTERVAL_SECONDS does not rewrite ledger.json.
+        ledger::append(&dir, &sample(now - 1.0, "second")).unwrap();
+        ledger::fold_if_due(&dir, now + 10.0).unwrap();
+        assert_eq!(ledger::load(&dir).unwrap().entries.len(), 1);
+
+        // Once FOLD_INTERVAL_SECONDS has elapsed, the new run is folded.
+        ledger::fold_if_due(&dir, now + FOLD_INTERVAL_SECONDS + 1.0).unwrap();
+        assert_eq!(ledger::load(&dir).unwrap().entries.len(), 2);
+
+        // Explicit fold always merges immediately regardless of interval.
+        ledger::append(&dir, &sample(now, "third")).unwrap();
+        assert_eq!(ledger::fold(&dir, now).unwrap().entries.len(), 3);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fold_if_due_skips_reading_ledger_when_log_is_not_newer() {
+        let dir = scratch("fold-idle");
+        let now = ledger::now();
+        // Write a damaged ledger.json with no newer runs.log: fold_if_due
+        // must not read or rewrite it until the daily prune interval.
+        std::fs::write(dir.join("ledger.json"), "{ not json").unwrap();
+        ledger::fold_if_due(&dir, now + FOLD_INTERVAL_SECONDS + 10.0).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("ledger.json")).unwrap(), "{ not json");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
