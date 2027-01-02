@@ -43,7 +43,7 @@ cargo test && cargo build --release && ./target/release/loadgate --help
 
 | Command | What it does |
 |---|---|
-| `loadgate hook pre [--harness NAME] [--meter] [--record-only]` | Before-command hook; NAME is claude (default), codex, gemini, antigravity or opencode |
+| `loadgate hook pre [--harness NAME] [--meter] [--record-only]` | Before-command hook; NAME is claude (default), codex, antigravity or opencode |
 | `loadgate metered [--session ID] COMMAND` | Run COMMAND and record its CPU use (what the other harnesses' hooks rewrite commands into) |
 | `loadgate hook post` | `PostToolUse` hook for the Bash tool |
 | `loadgate ledger` | Print measured command costs and their classes |
@@ -82,7 +82,6 @@ explain each part.
 loadgate install --apply --record-only --harness opencode
 loadgate install --apply --record-only --harness codex
 loadgate install --apply --record-only --harness antigravity
-loadgate install --apply --record-only --harness gemini
 ```
 
 | Harness | File changed | State |
@@ -90,7 +89,6 @@ loadgate install --apply --record-only --harness gemini
 | OpenCode | `~/.config/opencode/plugin/loadgate.ts` (a plugin) | verified in real sessions |
 | Codex | `~/.codex/hooks.json` | verified in a real session; new hooks must be trusted in Codex with `/hooks` |
 | Antigravity | `~/.gemini/config/hooks.json` | verified in a real session |
-| Gemini CLI | `~/.gemini/settings.json` | built from the documented format; not run live |
 
 These harnesses have no shell-prefix setting, so their before-command hook
 rewrites each command to `loadgate metered '<command>'`, which measures
@@ -393,7 +391,7 @@ A build is a command with a signature such as `cargo build`, `cargo test`,
 in `src/seeds.toml`, plus `builds.signatures`). It runs in its own scope
 inside the slice, so build servers it starts stay there after it ends. This
 covers every harness: Claude Code through `loadgate shell`, and Codex,
-OpenCode, Gemini CLI and Antigravity through `loadgate metered`. Their
+OpenCode and Antigravity through `loadgate metered`. Their
 record-only hooks already rewrite commands into that form. Commands run
 through `loadgate capped` or `loadgate reserve` run in the builds slice too,
 whatever they are. A reserved command has a slice of its own in there: it

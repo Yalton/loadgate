@@ -260,7 +260,7 @@ const METERED_USAGE: &str = "\
 Usage: loadgate metered [--session ID] [--shell PATH] COMMAND
 
 Run COMMAND (one argument, shell text) and record its CPU use. The
-before-tool hooks of Codex, Gemini CLI, Antigravity and OpenCode rewrite
+before-tool hooks of Codex, Antigravity and OpenCode rewrite
 commands into this form.
 
   --session ID   Session to record the run under

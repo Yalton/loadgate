@@ -25,8 +25,7 @@ Usage: loadgate <command>
 Commands:
   hook pre [--harness NAME] [--meter] [--record-only]
                         Before-command hook (reads JSON on stdin). NAME is
-                        claude (default), codex, gemini, antigravity or
-                        opencode; --meter rewrites the command to run
+                        claude (default), codex, antigravity or opencode; --meter rewrites the command to run
                         under `loadgate metered`; --record-only never
                         denies
   hook post             After-command hook (reads JSON on stdin)

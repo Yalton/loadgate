@@ -221,7 +221,6 @@ pub fn decide(
 pub enum Harness {
     Claude,
     Codex,
-    Gemini,
     Antigravity,
     OpenCode,
 }
@@ -231,7 +230,6 @@ impl Harness {
         Some(match name {
             "claude" => Harness::Claude,
             "codex" => Harness::Codex,
-            "gemini" => Harness::Gemini,
             "antigravity" => Harness::Antigravity,
             "opencode" => Harness::OpenCode,
             _ => return None,
@@ -242,7 +240,6 @@ impl Harness {
         match self {
             Harness::Claude => "claude",
             Harness::Codex => "codex",
-            Harness::Gemini => "gemini",
             Harness::Antigravity => "antigravity",
             Harness::OpenCode => "opencode",
         }
@@ -272,7 +269,7 @@ pub fn parse_call(input: &[u8], harness: Harness) -> Option<Call> {
                 session: text(&value["conversationId"]),
             })
         }
-        // Claude Code, Codex, Gemini CLI and the OpenCode plugin:
+        // Claude Code, Codex and the OpenCode plugin:
         // {"tool_input":{"command":..},"cwd":..,"session_id":..}
         _ => Some(Call {
             command: text(&value["tool_input"]["command"])?,
@@ -290,10 +287,9 @@ pub fn metered_command(exe: &str, call: &Call, harness: Harness) -> String {
         Some(session) => format!(" --session {}", shell_quote(session)),
         None => String::new(),
     };
-    // Gemini CLI and Antigravity run commands with bash; the others use the
-    // user's shell, which is also the meter's default.
+    // Antigravity runs commands with bash; the others use the user's shell, which is also the meter's default.
     let shell = match harness {
-        Harness::Gemini | Harness::Antigravity => " --shell /bin/bash",
+        Harness::Antigravity => " --shell /bin/bash",
         _ => "",
     };
     format!("{exe} metered{session}{shell} {}", shell_quote(&call.command))
@@ -354,8 +350,7 @@ pub fn hook_output(decision: &Decision, harness: Harness, rewrite: Option<&str>)
             }
             json!({ "hookSpecificOutput": specific })
         }
-        // The OpenCode plugin reads the same shape as Gemini CLI.
-        Harness::Gemini | Harness::OpenCode => match (deny, rewrite) {
+        Harness::OpenCode => match (deny, rewrite) {
             (Some(reason), _) => json!({ "decision": "deny", "reason": reason }),
             (None, Some(command)) => json!({ "hookSpecificOutput": { "tool_input": { "command": command } } }),
             (None, None) => return None,
@@ -699,14 +694,12 @@ mod tests {
         assert_eq!(value["hookSpecificOutput"]["updatedInput"]["command"], "w");
         assert_eq!(value["hookSpecificOutput"]["additionalContext"], "note");
         assert_eq!(hook_output(&Decision::Allow, Harness::Codex, None), None);
-        // Gemini CLI and the OpenCode plugin.
-        for harness in [Harness::Gemini, Harness::OpenCode] {
-            let value = output(&deny, harness, Some("w"));
-            assert_eq!(value, serde_json::json!({"decision": "deny", "reason": "why"}));
-            let value = output(&Decision::Allow, harness, Some("w"));
-            assert_eq!(value, serde_json::json!({"hookSpecificOutput": {"tool_input": {"command": "w"}}}));
-            assert_eq!(hook_output(&Decision::Allow, harness, None), None);
-        }
+        // The OpenCode plugin.
+        let value = output(&deny, Harness::OpenCode, Some("w"));
+        assert_eq!(value, serde_json::json!({"decision": "deny", "reason": "why"}));
+        let value = output(&Decision::Allow, Harness::OpenCode, Some("w"));
+        assert_eq!(value, serde_json::json!({"hookSpecificOutput": {"tool_input": {"command": "w"}}}));
+        assert_eq!(hook_output(&Decision::Allow, Harness::OpenCode, None), None);
         // Antigravity.
         assert_eq!(output(&deny, Harness::Antigravity, Some("w")), serde_json::json!({"decision": "deny", "reason": "why"}));
         assert_eq!(
@@ -720,7 +713,7 @@ mod tests {
     fn gate_parses_each_harness_input() {
         let common = br#"{"session_id":"s1","cwd":"/repo","tool_name":"Bash","tool_input":{"command":"cargo test"}}"#;
         let expected = Call { command: "cargo test".into(), cwd: Some("/repo".into()), session: Some("s1".into()) };
-        for harness in [Harness::Claude, Harness::Codex, Harness::Gemini, Harness::OpenCode] {
+        for harness in [Harness::Claude, Harness::Codex, Harness::OpenCode] {
             assert_eq!(parse_call(common, harness), Some(expected.clone()), "{harness:?}");
         }
         let antigravity = br#"{"hookEventName":"PreToolUse","conversationId":"s1","cwd":"/elsewhere","toolCall":{"id":"t","name":"run_command","args":{"CommandLine":"cargo test","Cwd":"/repo"}}}"#;
@@ -740,7 +733,7 @@ mod tests {
             "/bin/loadgate metered --session 's 1' 'echo '\\''hi'\\'' && ls'"
         );
         let anonymous = Call { session: None, ..call };
-        assert_eq!(metered_command("/bin/loadgate", &anonymous, Harness::Gemini), "/bin/loadgate metered --shell /bin/bash 'echo '\\''hi'\\'' && ls'");
+        assert_eq!(metered_command("/bin/loadgate", &anonymous, Harness::Antigravity), "/bin/loadgate metered --shell /bin/bash 'echo '\\''hi'\\'' && ls'");
         assert!(already_wrapped("/bin/loadgate metered 'x'", "/bin/loadgate"));
         assert!(already_wrapped("loadgate capped -- cargo test", "/bin/loadgate"));
         assert!(already_wrapped("/home/u/.cargo/bin/loadgate capped -- x", "/bin/loadgate"));
@@ -749,7 +742,7 @@ mod tests {
 
     #[test]
     fn gate_harness_names_round_trip() {
-        for harness in [Harness::Claude, Harness::Codex, Harness::Gemini, Harness::Antigravity, Harness::OpenCode] {
+        for harness in [Harness::Claude, Harness::Codex, Harness::Antigravity, Harness::OpenCode] {
             assert_eq!(Harness::parse(harness.name()), Some(harness));
         }
         assert_eq!(Harness::parse("cursor"), None);
